@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from botocore.awsrequest import AWSResponse
+from botocore.credentials import DeferredRefreshableCredentials
 from django.db import connection
 from pydantic import BaseModel
 from pydantic import field_validator
@@ -458,12 +459,16 @@ class SlowSession:
         return client
 
     def let_go(self) -> None:
-        """Release the abandoned threads and wait for them to end."""
         self.release.set()
-        for thread in threading.enumerate():
-            if thread.name.startswith("AnyIO"):
-                thread.join(5)
-                assert not thread.is_alive()
+        wait_for_abandoned_threads()
+
+
+def wait_for_abandoned_threads() -> None:
+    """Or they would carry on after the fixtures are undone, with the real AWS."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("AnyIO"):
+            thread.join(5)
+            assert not thread.is_alive()
 
 
 def seconds_to_time_out(how: str) -> float:
@@ -547,8 +552,39 @@ def test_timeout_bounds_the_slow_imports(
 
     assert seconds_to_time_out(how) < 1
 
-    release.set()
     assert credit.names == ["reserve", "cancel"]
+    release.set()
+    wait_for_abandoned_threads()
+
+
+@both
+def test_a_request_that_is_signed_too_late_is_not_sent(
+    credit: FakeCredits, aws: FakeAWS, how: str
+) -> None:
+    """Its credentials took longer to refresh than the call had left."""
+    refreshing, refreshed = threading.Event(), threading.Event()
+
+    def refresh() -> dict[str, str]:
+        refreshing.set()
+        assert refreshed.wait(5)
+        return {
+            "access_key": "dummy-id",
+            "secret_key": "dummy-secret",
+            "token": "dummy-token",
+            "expiry_time": "2100-01-01T00:00:00Z",
+        }
+
+    session: Any = aws.session
+    session._session._credentials = DeferredRefreshableCredentials(refresh, "test")
+    bedrock.warm()
+
+    assert seconds_to_time_out(how) < 1
+
+    assert refreshing.is_set()
+    assert credit.names == ["reserve", "cancel"]
+    refreshed.set()
+    wait_for_abandoned_threads()
+    assert aws.requests == []
 
 
 @both

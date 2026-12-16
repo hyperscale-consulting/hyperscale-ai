@@ -107,9 +107,18 @@ async def send(choice: ModelChoice, request: Request, *, stream: bool) -> Reply:
     answer, because that has been paid for.
     """
     client = await _client_for_one_call(request.timeout)
+    over = threading.Event()
+
+    def refuse_if_over(**kwargs: Any) -> None:
+        """Signing can wait for new credentials until after the call is over."""
+        if over.is_set():
+            raise NoAnswer("cancelled")
+
+    client.meta.events.register_first("before-send", refuse_if_over)
     try:
         response = await _converse(client, choice, request, stream=stream)
     finally:
+        over.set()
         client.close()
     reply = _whole_reply(response)
     if reply is None:
@@ -270,6 +279,16 @@ def aws_session() -> Session:
 
 # Held to import, and to use the session, which isn't safe to share.
 _making_a_client = threading.Lock()
+
+
+def _replace_the_lock() -> None:
+    """A thread that held it when this process was forked isn't here to let go."""
+    global _making_a_client
+    _making_a_client = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_replace_the_lock)
 
 
 async def _client_for_one_call(timeout: float) -> BedrockRuntimeClient:

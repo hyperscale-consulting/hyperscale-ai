@@ -3,6 +3,7 @@ import base64
 import copy
 import json
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -636,3 +637,46 @@ def test_warm_works_without_credentials(aws: FakeAWS, error: Exception | None) -
     aws.session.get_credentials = get_credentials
 
     bedrock.warm()
+
+
+FORK_DURING_WARM = """
+import asyncio, os, sys, threading, time
+from hyperscale.ai import bedrock
+from tests.stubs import choice, FakeAWS
+
+aws, warming = FakeAWS(), threading.Event()
+bedrock.aws_session = lambda: aws.session
+request = bedrock.Request("", ("hello",), {"type": "object"}, 100, 5)
+asyncio.run(bedrock.send(choice(), request, stream=False))
+
+def get_credentials():
+    warming.set()
+    time.sleep(60)
+
+aws.session.get_credentials = get_credentials
+threading.Thread(target=bedrock.warm, daemon=True).start()
+warming.wait()
+child = os.fork()
+if child == 0:
+    try:
+        call = bedrock.send(choice(), request, stream=False)
+        reply = asyncio.run(asyncio.wait_for(call, 5))
+        os._exit(0 if reply.text else 1)
+    except BaseException:
+        os._exit(1)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_process_forked_during_warm_can_still_make_a_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Looking up macOS's own proxy settings crashes a forked process.
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    ran = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", FORK_DURING_WARM], timeout=30
+    )
+
+    assert ran.returncode == 0
