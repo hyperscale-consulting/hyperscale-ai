@@ -9,6 +9,7 @@ from hyperscale.ai.actions import app_residency
 from hyperscale.ai.actions import is_wider
 from hyperscale.ai.actions import registered_actions
 from hyperscale.ai.actions import RESIDENCIES
+from hyperscale.ai.actions import unknown_values
 
 REQUIRED_SETTINGS = (
     "HYPERSCALE_AI_PARAMETER",
@@ -19,7 +20,10 @@ REQUIRED_SETTINGS = (
 
 
 def check_actions(app_configs: object, **kwargs: Any) -> list[CheckMessage]:
-    """E001: no action wider than its app. E002: one action to a name."""
+    """E001: no action wider than its app. E002: one action to a name.
+
+    E005: no action with a value we don't know.
+    """
     # Actions are defined beside the views that use them, so load those first.
     if urlconf := getattr(settings, "ROOT_URLCONF", None):
         import_module(urlconf)
@@ -27,7 +31,17 @@ def check_actions(app_configs: object, **kwargs: Any) -> list[CheckMessage]:
     app = app_residency()
     errors: list[CheckMessage] = []
     for action in actions:
-        if app and action.residency and is_wider(action.residency, than=app):
+        unknown = unknown_values(action)
+        for field, value in unknown.items():
+            errors.append(
+                Error(
+                    f"AI action {action.name!r} has an unknown {field}, {value!r}.",
+                    id="hyperscale_ai.E005",
+                )
+            )
+        if "residency" in unknown or app is None or action.residency is None:
+            continue
+        if is_wider(action.residency, than=app):
             errors.append(
                 Error(
                     f"AI action {action.name!r} has residency {action.residency!r}, "

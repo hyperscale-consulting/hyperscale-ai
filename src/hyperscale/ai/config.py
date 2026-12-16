@@ -7,6 +7,7 @@ setting must not break a running app, so the last good one is kept.
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -15,7 +16,6 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 from typing import cast
-from typing import get_args
 from typing import TYPE_CHECKING
 
 from django.conf import settings
@@ -23,6 +23,8 @@ from django.core.exceptions import ImproperlyConfigured
 
 from hyperscale.ai.actions import Action
 from hyperscale.ai.actions import effective_residency
+from hyperscale.ai.actions import EFFORTS
+from hyperscale.ai.actions import MODEL_CLASSES
 from hyperscale.ai.actions import ModelClass
 from hyperscale.ai.actions import RESIDENCIES
 from hyperscale.ai.actions import Residency
@@ -37,10 +39,24 @@ REFRESH_SECONDS = 60
 # How soon to try again when there is no earlier value to use.
 EMPTY_RETRY_SECONDS = 5
 
+# London. A model ID with no route prefix runs in the client's own region, so
+# every AWS client must use this one for `uk` to mean the UK.
+REGION = "eu-west-2"
+
 PROVIDER = "bedrock:"
-# Bedrock model IDs that start with one of these may run in other regions.
-CROSS_REGION_PREFIXES = ("global.", "eu.", "us.", "apac.", "jp.", "au.")
-MODEL_CLASSES: tuple[ModelClass, ...] = get_args(ModelClass.__value__)
+# A model ID, and never an ARN: an ARN can name a profile on a wider route.
+MODEL_ID = re.compile(r"(?!arn:)[a-z0-9][a-z0-9.:-]*")
+# An allow-list, so a route prefix we haven't heard of is refused.
+SUPPLIERS = (
+    "anthropic",
+    "amazon",
+    "cohere",
+    "google",
+    "meta",
+    "mistral",
+    "openai",
+    "qwen",
+)
 
 
 @dataclass(frozen=True)
@@ -115,6 +131,7 @@ def ssm_client() -> SSMClient:
 
     return boto3.client(  # pyright: ignore[reportUnknownMemberType]
         "ssm",
+        region_name=REGION,
         config=Config(
             connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}
         ),
@@ -183,6 +200,9 @@ def parse_models(text: str) -> Models:
 
 def _parse_choice(value: object, residency: Residency, path: str) -> ModelChoice:
     entry = _object(value, path)
+    for name in entry:
+        if name not in ("model", "settings"):
+            raise InvalidSetting(f"{path}.{name}")
     model_key = entry.get("model")
     if not isinstance(model_key, str) or not model_key.startswith(PROVIDER):
         raise InvalidSetting(f"{path}.model")
@@ -192,7 +212,7 @@ def _parse_choice(value: object, residency: Residency, path: str) -> ModelChoice
     options = _object(entry.get("settings", {}), f"{path}.settings")
     for name, option in options.items():
         match name:
-            case "thinking" if option in ("low", "medium", "high"):
+            case "thinking" if option in EFFORTS:
                 pass
             case "cache" if isinstance(option, bool):
                 pass
@@ -208,10 +228,14 @@ def _parse_choice(value: object, residency: Residency, path: str) -> ModelChoice
 
 
 def _stays_within(model_id: str, residency: Residency) -> bool:
-    """Whether the model ID's prefix is the route for this residency."""
-    if residency == "uk":
-        return bool(model_id) and not model_id.startswith(CROSS_REGION_PREFIXES)
-    return model_id.startswith(f"{residency}.")
+    """Whether the model ID is on the route for this residency, and no wider."""
+    if not MODEL_ID.fullmatch(model_id):
+        return False
+    prefix = "" if residency == "uk" else f"{residency}."
+    if not model_id.startswith(prefix):
+        return False
+    supplier, _, name = model_id.removeprefix(prefix).partition(".")
+    return supplier in SUPPLIERS and bool(name)
 
 
 def _object(value: object, path: str) -> dict[str, Any]:

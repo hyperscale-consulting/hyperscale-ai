@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from django.core.checks import CheckMessage
@@ -80,6 +81,34 @@ def test_the_same_action_defined_again_is_fine() -> None:
     action("draft")
 
     assert ids() == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("model_class", "ballanced"),
+        ("budget_tier", "huge"),
+        ("residency", "UK"),
+        ("effort", "max"),
+    ],
+)
+def test_an_action_with_an_unknown_value(field: str, value: str) -> None:
+    fields: dict[str, Any] = {"model_class": "balanced", "budget_tier": "small"}
+    fields[field] = value
+    Action("misspelt", **fields)
+
+    [error] = our_errors()
+
+    assert error.id == "hyperscale_ai.E005"
+    assert "'misspelt'" in error.msg
+    assert field in error.msg and repr(value) in error.msg
+
+
+def test_each_unknown_value_is_reported() -> None:
+    fields: dict[str, Any] = {"model_class": "x", "budget_tier": "y"}
+    Action("misspelt", **fields)
+
+    assert ids() == ["hyperscale_ai.E005"] * 2
 
 
 @pytest.mark.parametrize("name", CONFIGURED)

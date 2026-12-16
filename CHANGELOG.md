@@ -17,5 +17,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The errors `AIError`, `InsufficientCredits`, `AIUnavailable` and
   `UnusableAnswer`.
 - System checks `hyperscale_ai.E001` (an action wider than its app), `E002` (two
-  actions with one name), `E003` (missing settings outside `DEBUG`) and `E004`
-  (an unknown residency).
+  actions with one name), `E003` (missing settings outside `DEBUG`), `E004`
+  (an unknown app residency) and `E005` (an action with an unknown value).

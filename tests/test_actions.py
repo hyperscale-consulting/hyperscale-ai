@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 from pytest_django.fixtures import Settings
@@ -93,6 +94,29 @@ def test_an_app_with_no_valid_residency_is_refused(
         effective_residency(action(residency=own))
 
     assert refused.value.reason == "no_model_setting"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"model_class": "ballanced"},
+        {"budget_tier": "huge"},
+        {"residency": "UK"},
+        {"effort": "max"},
+    ],
+)
+def test_an_invalid_action_registers_but_cannot_be_used(
+    settings: Settings, fields: dict[str, Any]
+) -> None:
+    settings.HYPERSCALE_AI_RESIDENCY = "global"
+    good: dict[str, Any] = {"model_class": "balanced", "budget_tier": "small"}
+
+    invalid = Action("draft", **good | fields)
+
+    assert registered_actions() == [invalid]
+    with pytest.raises(AIUnavailable) as refused:
+        effective_residency(invalid)
+    assert refused.value.reason == "invalid_action"
 
 
 @pytest.mark.parametrize(
