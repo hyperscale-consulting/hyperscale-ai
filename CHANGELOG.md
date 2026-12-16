@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `arun` streams, and cancelling it cancels the reservation.
 - `hyperscale.ai.Image`, `Document` and `CachePoint`, for prompts that are more
   than text. Prompts over Bedrock's limits are refused before reserving.
-- `hyperscale.ai.warm`: import boto3 and pydantic-ai at start-up.
+- `hyperscale.ai.warm`: load boto3, pydantic-ai and the AWS credentials at
+  start-up.
 - The errors `AIError`, `InsufficientCredits`, `AIUnavailable` and
   `UnusableAnswer`.
 - System checks `hyperscale_ai.E001` (an action wider than its app), `E002` (two

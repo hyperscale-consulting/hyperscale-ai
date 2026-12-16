@@ -2,8 +2,11 @@ import asyncio
 import logging
 import threading
 import time
+import traceback
 from collections.abc import Awaitable
 from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -235,6 +238,13 @@ def refuse_answer(value: Any) -> None:
     raise UnusableAnswer("no_drafts")
 
 
+def refuse_number(value: Any) -> None:
+    try:
+        int(value["a"])
+    except ValueError:
+        raise UnusableAnswer("bad_number")  # noqa: B904
+
+
 @both
 @pytest.mark.parametrize(
     "stop,text,options,reason",
@@ -257,6 +267,7 @@ def refuse_answer(value: Any) -> None:
         ("end_turn", '{"ok": false}', {"output": Answer}, "invalid_output"),
         ("end_turn", f'{{"a": "{CANARY}"}}', {"parse": refuse_value}, "invalid_output"),
         ("end_turn", "{}", {"parse": refuse_answer}, "no_drafts"),
+        ("end_turn", f'{{"a": "{CANARY}"}}', {"parse": refuse_number}, "bad_number"),
     ],
 )
 def test_unusable_answers_are_charged(
@@ -277,6 +288,7 @@ def test_unusable_answers_are_charged(
     # A JSONDecodeError or ValidationError holds the answer, and a traceback
     # would show it.
     assert error.__cause__ is None and error.__context__ is None
+    assert CANARY not in "".join(traceback.format_exception(error))
 
 
 def test_a_stop_sequence_is_a_usable_end(model: FakeSend) -> None:
@@ -349,6 +361,35 @@ def test_no_answer_is_not_charged(
 
 
 @both
+@pytest.mark.parametrize(
+    "model_id",
+    ["global.amazon.nova-2-lite-v1:0", "global.openai.gpt-4o"],
+    ids=["no native output", "not on Converse"],
+)
+def test_a_model_that_cannot_be_used_is_named_as_the_problem(
+    credit: FakeCredits,
+    aws: FakeAWS,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+    model_id: str,
+) -> None:
+
+    def choose_model(action: Action) -> ModelChoice:
+        return choice(model_id=model_id)
+
+    monkeypatch.setattr(config, "choose_model", choose_model)
+
+    assert failure(AIUnavailable, how).reason == "model_error"
+
+    record = logged(caplog, "ai.call_failed")
+    assert record["error_code"] == "unsupported_model"
+    assert record["model"] == model_id
+    assert credit.names == ["reserve", "cancel"]
+    assert aws.requests == []
+
+
+@both
 def test_a_failed_cancel_is_logged(
     credit: FakeCredits, model: FakeSend, caplog: pytest.LogCaptureFixture, how: str
 ) -> None:
@@ -387,6 +428,126 @@ def test_timeout_bounds_a_boto_call_that_blocks_its_thread(
 
     assert failure(AIUnavailable, how, timeout=0.2).reason == "timeout"
     assert time.monotonic() - began < 1
+    assert credit.names == ["reserve", "cancel"]
+
+
+class SlowSession:
+    """Holds each client up, as a slow credentials endpoint does."""
+
+    def __init__(self, aws: FakeAWS, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.made: list[Any] = []
+        self.closed: list[Any] = []
+        session: Any = aws.session
+        self._make = session.client
+        monkeypatch.setattr(aws.session, "client", self._client)
+
+    def _client(self, *args: Any, **kwargs: Any) -> Any:
+        self.reached.set()
+        self.release.wait(3)
+        client = self._make(*args, **kwargs)
+        close = client.close
+
+        def note_close() -> None:
+            self.closed.append(client)
+            close()
+
+        client.close = note_close
+        self.made.append(client)
+        return client
+
+    def let_go(self) -> None:
+        """Release the abandoned threads and wait for them to end."""
+        self.release.set()
+        for thread in threading.enumerate():
+            if thread.name.startswith("AnyIO"):
+                thread.join(5)
+                assert not thread.is_alive()
+
+
+def seconds_to_time_out(how: str) -> float:
+    began = time.monotonic()
+    assert failure(AIUnavailable, how, timeout=0.2).reason == "timeout"
+    return time.monotonic() - began
+
+
+@both
+def test_timeout_bounds_making_a_client(
+    credit: FakeCredits, aws: FakeAWS, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    slow = SlowSession(aws, monkeypatch)
+    bedrock.warm()
+
+    assert seconds_to_time_out(how) < 1
+
+    assert credit.names == ["reserve", "cancel"]
+    slow.let_go()
+    assert len(slow.made) == 1
+    assert slow.closed == slow.made
+    assert aws.requests == []
+
+
+@both
+def test_timeout_bounds_waiting_for_another_calls_client(
+    credit: FakeCredits, aws: FakeAWS, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    slow = SlowSession(aws, monkeypatch)
+    bedrock.warm()
+
+    with ThreadPoolExecutor(4) as pool:
+        times = list(pool.map(seconds_to_time_out, [how] * 4))
+
+    assert max(times) < 1
+    assert sorted(credit.names) == ["cancel"] * 4 + ["reserve"] * 4
+    slow.let_go()
+    # The three that were waiting gave up, so only one client was ever made.
+    assert len(slow.made) == 1
+    assert slow.closed == slow.made
+    assert aws.requests == []
+
+
+def test_a_client_made_just_as_the_call_is_cancelled_is_closed(
+    credit: FakeCredits, aws: FakeAWS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow = SlowSession(aws, monkeypatch)
+    bedrock.warm()
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            arun(action(), instructions="", prompt="a", output=SCHEMA)
+        )
+        assert await asyncio.to_thread(slow.reached.wait, 5)
+        slow.release.set()
+        # Block the loop, so it can't see the client before the cancellation.
+        while not slow.made:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert credit.names == ["reserve", "cancel"]
+    assert (slow.closed, aws.requests) == (slow.made, [])
+
+
+@both
+@pytest.mark.usefixtures("aws")
+def test_timeout_bounds_the_slow_imports(
+    credit: FakeCredits, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    release = threading.Event()
+
+    def import_module(name: str) -> None:
+        release.wait(3)
+
+    monkeypatch.setattr(bedrock, "import_module", import_module)
+
+    assert seconds_to_time_out(how) < 1
+
+    release.set()
     assert credit.names == ["reserve", "cancel"]
 
 
@@ -540,6 +701,31 @@ def test_run_stopped_from_the_keyboard_cancels(
     failure(KeyboardInterrupt, "run")
 
     assert credit.names == ["reserve", "cancel"]
+
+
+@pytest.mark.parametrize(
+    "error,closed", [(None, "settle"), (NoAnswer("model_error"), "cancel")]
+)
+def test_run_stopped_after_the_model_answered(
+    credit: FakeCredits,
+    model: FakeSend,
+    monkeypatch: pytest.MonkeyPatch,
+    error: NoAnswer | None,
+    closed: str,
+) -> None:
+    """Stopped while `asyncio.run` tidies up, the answer is still paid for."""
+    close = asyncio.Runner.close
+
+    def interrupted(runner: asyncio.Runner) -> None:
+        close(runner)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(asyncio.Runner, "close", interrupted)
+    model.error = error
+
+    failure(KeyboardInterrupt, "run")
+
+    assert credit.names == ["reserve", closed]
 
 
 def test_run_works_again_in_a_new_loop_and_in_threads(
@@ -722,29 +908,50 @@ def test_cancelled_just_after_the_model_answered(
     assert credit.names == ["reserve", "settle"]
 
 
-def test_cancelled_at_every_step(credit: FakeCredits, model: FakeSend) -> None:
-    """Cancel after each turn of the event loop in which the task could be."""
+class InlineExecutor(ThreadPoolExecutor):
+    """Does its work at once, so a call takes the same turns every time."""
 
-    async def scenario(turns: int) -> bool:
+    def submit[**P, T](
+        self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[T]:
+        done: Future[T] = Future()
+        done.set_result(fn(*args, **kwargs))
+        return done
+
+
+def test_cancelled_at_every_step(credit: FakeCredits, model: FakeSend) -> None:
+    """Cancel at each turn of the event loop up to the settle, and beyond it."""
+
+    async def three_turns() -> None:
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    async def scenario(turns: int) -> None:
+        asyncio.get_running_loop().set_default_executor(InlineExecutor())
         task = asyncio.create_task(
             arun(action(), instructions="", prompt="a", output=SCHEMA)
         )
         for _ in range(turns):
-            await asyncio.sleep(0.0005)
+            await asyncio.sleep(0)
         task.cancel()
-        try:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        except asyncio.CancelledError:
-            return True
-        return False
 
-    model.before = lambda: asyncio.sleep(0.002)
-    for turns in range(40):
+    model.before = three_turns
+    outcomes: list[list[str]] = []
+    while outcomes.count(["reserve", "settle"]) < 2:
         credit.calls.clear()
-        cancelled = asyncio.run(scenario(turns))
-        assert credit.names in ([], ["reserve", "cancel"], ["reserve", "settle"])
-        if not cancelled:
-            assert credit.names == ["reserve", "settle"]
+        asyncio.run(scenario(turns=len(outcomes)))
+        outcomes.append(credit.names)
+        assert len(outcomes) < 100
+
+    nothing, undone, paid = [], ["reserve", "cancel"], ["reserve", "settle"]
+    assert [outcomes[0], outcomes[-1]] == [nothing, paid]
+    # Each kind, and in the order that the steps come.
+    order = [nothing, undone, paid]
+    steps = [order.index(outcome) for outcome in outcomes]
+    assert set(steps) == {0, 1, 2}
+    assert steps == sorted(steps)
 
 
 def test_a_loop_that_shuts_down_still_cancels(

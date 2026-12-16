@@ -17,6 +17,7 @@ from urllib.parse import unquote
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import NoCredentialsError
 from botocore.exceptions import ReadTimeoutError
 from opentelemetry.trace import NoOpTracer
 from opentelemetry.trace import NoOpTracerProvider
@@ -517,6 +518,49 @@ def test_botocore_logs_no_content(
     assert "canary" not in caplog.text
 
 
+@pytest.fixture
+def loggers() -> Iterator[None]:
+    """Puts back the levels of every logger a test changes."""
+    names = ("", "botocore", "botocore.endpoint", "botocore.parsers")
+    before = {name: logging.getLogger(name).level for name in names}
+    yield
+    for name, level in before.items():
+        logging.getLogger(name).setLevel(level)
+
+
+@pytest.mark.usefixtures("aws", "loggers")
+@pytest.mark.parametrize(
+    "root,own,expected",
+    [
+        ("DEBUG", "NOTSET", "INFO"),
+        ("WARNING", "DEBUG", "INFO"),
+        ("WARNING", "NOTSET", "WARNING"),
+        ("INFO", "NOTSET", "INFO"),
+        ("DEBUG", "ERROR", "ERROR"),
+    ],
+)
+def test_botocore_is_only_ever_made_quieter(root: str, own: str, expected: str) -> None:
+    logging.getLogger().setLevel(root)
+    logging.getLogger("botocore").setLevel(own)
+
+    bedrock.runtime_client(30)
+
+    level = logging.getLogger("botocore").getEffectiveLevel()
+    assert logging.getLevelName(level) == expected
+
+
+@pytest.mark.usefixtures("aws", "loggers")
+def test_a_botocore_logger_with_its_own_level_is_made_quieter_too() -> None:
+    endpoint = logging.getLogger("botocore.endpoint")
+    parsers = logging.getLogger("botocore.parsers")
+    endpoint.setLevel(logging.DEBUG)
+    parsers.setLevel(logging.ERROR)
+
+    bedrock.runtime_client(30)
+
+    assert (endpoint.level, parsers.level) == (logging.INFO, logging.ERROR)
+
+
 class RecordingTracer(NoOpTracer):
     def __init__(self) -> None:
         self.spans: list[str] = []
@@ -569,3 +613,26 @@ def test_warm_loads_the_slow_imports() -> None:
 
     assert ran.stdout.strip() == "[] ['boto3', 'pydantic_ai.models.bedrock'] 1 1"
     assert ran.stderr == ""
+
+
+def test_warm_loads_the_credentials(aws: FakeAWS) -> None:
+    """So the first call doesn't wait for a credentials endpoint."""
+    loaded: list[bool] = []
+    load: Any = aws.session.get_credentials
+    get_credentials: Any = lambda: loaded.append(True) or load()  # noqa: E731
+    aws.session.get_credentials = get_credentials
+
+    bedrock.warm()
+
+    assert loaded == [True]
+
+
+@pytest.mark.parametrize("error", [None, NoCredentialsError()])
+def test_warm_works_without_credentials(aws: FakeAWS, error: Exception | None) -> None:
+    def get_credentials() -> Any:
+        if error:
+            raise error
+
+    aws.session.get_credentials = get_credentials
+
+    bedrock.warm()

@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field
 from functools import cache
@@ -35,6 +36,8 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")
 
 CONNECT_TIMEOUT = 3
+# The central setting names a model that can't do what we ask of every model.
+UNSUPPORTED = "unsupported_model"
 
 
 @dataclass(frozen=True)
@@ -84,17 +87,17 @@ class NoAnswer(Exception):
 
 
 def warm() -> None:
-    """Import boto3 and pydantic-ai now.
+    """Load boto3, pydantic-ai and the AWS credentials now.
 
-    Otherwise the first call does, and that takes a second or more of its timeout.
+    Otherwise the first call does, out of its own timeout, and that can take
+    seconds. It does nothing about credentials that can't be loaded.
     """
-    for name in (
-        "boto3",
-        "pydantic_ai.direct",
-        "pydantic_ai.models.bedrock",
-        "pydantic_ai.providers.bedrock",
-    ):
-        import_module(name)
+    with _making_a_client:
+        _import_libraries()
+        from botocore.exceptions import BotoCoreError
+
+        with suppress(BotoCoreError):
+            aws_session().get_credentials()
 
 
 async def send(choice: ModelChoice, request: Request, *, stream: bool) -> Reply:
@@ -103,8 +106,7 @@ async def send(choice: ModelChoice, request: Request, *, stream: bool) -> Reply:
     If it's cancelled when the whole answer has already arrived, it returns the
     answer, because that has been paid for.
     """
-    # Loading modules, files and credentials would block the event loop.
-    client = await asyncio.to_thread(runtime_client, request.timeout)
+    client = await _client_for_one_call(request.timeout)
     try:
         response = await _converse(client, choice, request, stream=stream)
     finally:
@@ -125,12 +127,16 @@ async def _converse(
     from pydantic_ai.direct import model_request
     from pydantic_ai.direct import model_request_stream
     from pydantic_ai.exceptions import ModelAPIError
+    from pydantic_ai.exceptions import UserError
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
 
-    model: BedrockConverseModel = BedrockConverseModel(
-        choice.model_id, provider=BedrockProvider(bedrock_client=client)
-    )
+    try:
+        model: BedrockConverseModel = BedrockConverseModel(
+            choice.model_id, provider=BedrockProvider(bedrock_client=client)
+        )
+    except UserError as error:  # It isn't on the Converse API.
+        raise NoAnswer("model_error", error_code=UNSUPPORTED) from error
     messages = _messages(choice, request)
     settings = _settings(choice, request)
     parameters = _parameters(request)
@@ -231,9 +237,12 @@ def _whole_reply(response: ModelResponse) -> Reply | None:
 
 def _no_answer(error: ModelAPIError, request_id: str | None) -> NoAnswer:
     from botocore.exceptions import ClientError
+    from pydantic_ai.exceptions import ModelFeatureUnsupportedError
     from pydantic_ai.exceptions import ModelRequestTimeout
     from pydantic_ai.exceptions import ModelTimeoutError
 
+    if isinstance(error, ModelFeatureUnsupportedError):
+        return NoAnswer("model_error", error_code=UNSUPPORTED)
     timed_out = isinstance(error, ModelRequestTimeout | ModelTimeoutError)
     reason = "timeout" if timed_out else "model_error"
     cause = error.__cause__
@@ -259,7 +268,38 @@ def aws_session() -> Session:
     return boto3.session.Session()
 
 
+# Held to import, and to use the session, which isn't safe to share.
 _making_a_client = threading.Lock()
+
+
+async def _client_for_one_call(timeout: float) -> BedrockRuntimeClient:
+    """Make a client in a thread, which is left behind if this is cancelled.
+
+    Imports and credentials can be slow, and neither can be interrupted. Work
+    in asyncio's own threads would hold up `asyncio.run`, which waits for them.
+    """
+    from anyio import to_thread
+
+    abandoned = threading.Event()
+    made: list[BedrockRuntimeClient] = []
+
+    def make() -> None:
+        with _making_a_client:
+            if abandoned.is_set():
+                return
+            made.append(runtime_client(timeout))
+        if abandoned.is_set():
+            made[0].close()
+
+    try:
+        await to_thread.run_sync(make, abandon_on_cancel=True)
+    except asyncio.CancelledError:
+        abandoned.set()
+        # It may have been made just before that. Closing twice is harmless.
+        for client in made:
+            client.close()
+        raise
+    return made[0]
 
 
 def runtime_client(timeout: float) -> BedrockRuntimeClient:
@@ -268,21 +308,40 @@ def runtime_client(timeout: float) -> BedrockRuntimeClient:
     It's cheap once the session is warm, and it opens a new connection. With no
     retries, an old one that AWS had dropped would fail the call.
     """
-    warm()
+    _import_libraries()
     from botocore.config import Config
 
-    # At DEBUG, botocore logs each request and answer in full.
-    botocore_logger = logging.getLogger("botocore")
-    if botocore_logger.level < logging.INFO:
-        botocore_logger.setLevel(logging.INFO)
-    # A session isn't safe to share between threads.
-    with _making_a_client:
-        return aws_session().client(  # pyright: ignore[reportUnknownMemberType]
-            "bedrock-runtime",
-            region_name=config.REGION,
-            config=Config(
-                connect_timeout=CONNECT_TIMEOUT,
-                read_timeout=timeout,
-                retries={"total_max_attempts": 1},
-            ),
-        )
+    _quieten_botocore()
+    return aws_session().client(  # pyright: ignore[reportUnknownMemberType]
+        "bedrock-runtime",
+        region_name=config.REGION,
+        config=Config(
+            connect_timeout=CONNECT_TIMEOUT,
+            read_timeout=timeout,
+            retries={"total_max_attempts": 1},
+        ),
+    )
+
+
+def _import_libraries() -> None:
+    for name in (
+        "boto3",
+        "pydantic_ai.direct",
+        "pydantic_ai.models.bedrock",
+        "pydantic_ai.providers.bedrock",
+    ):
+        import_module(name)
+
+
+def _quieten_botocore() -> None:
+    """At DEBUG, botocore logs each request and answer in full."""
+    names = [
+        n
+        for n in list(logging.root.manager.loggerDict)
+        if n.partition(".")[0] == "botocore"
+    ]
+    # The parent first, as the others may take their level from it.
+    for name in sorted(names):
+        botocore_logger = logging.getLogger(name)
+        if botocore_logger.getEffectiveLevel() < logging.INFO:
+            botocore_logger.setLevel(logging.INFO)

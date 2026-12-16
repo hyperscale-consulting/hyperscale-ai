@@ -427,6 +427,7 @@ name = "hyperscale-ai"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "boto3" },
     { name = "django" },
     { name = "pydantic-ai-slim", extra = ["bedrock"] },
@@ -447,6 +448,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.12" },
     { name = "boto3", specifier = ">=1.40" },
     { name = "django", specifier = ">=6.1" },
     { name = "pydantic-ai-slim", extras = ["bedrock"], specifier = ">=2.81,<3" },

@@ -109,8 +109,8 @@ def run(
     """Ask a model for one answer.
 
     ``output`` is a pydantic model, or a JSON schema for a dict. ``parse``, if
-    given, turns that into the result. It refuses an answer with ValueError or
-    UnusableAnswer.
+    given, turns that into the result. It refuses an answer with ValueError, or
+    with UnusableAnswer to give a reason of its own. Only the reason is kept.
 
     ``timeout`` is in seconds and covers the whole model request, up to 540.
 
@@ -127,13 +127,21 @@ def run(
         timeout=timeout,
     )
     metered = _reserve(action, choice, metadata)
+    # Kept here, as `asyncio.run` can be interrupted after the model answers.
+    replies: list[Reply | NoAnswer] = []
+
+    async def ask() -> None:
+        replies.append(await _ask(choice, request, stream=False))
+
     try:
-        reply = asyncio.run(_ask(choice, request, stream=False))
+        asyncio.run(ask())
     except asyncio.CancelledError:
-        reply = NoAnswer("model_error", error_code="CancelledError")
+        replies.append(NoAnswer("model_error", error_code="CancelledError"))
     except BaseException:  # such as KeyboardInterrupt
-        metered.cancel(NoAnswer("cancelled"))
+        replies.append(NoAnswer("cancelled"))
+        metered.close(replies[0])
         raise
+    reply = replies[0]
     metered.close(reply)
     if isinstance(reply, NoAnswer):
         raise AIUnavailable(reply.reason)
@@ -391,6 +399,8 @@ def _read(reply: Reply, output: Output, parse: Callable[[Any], Any] | None) -> A
         elif not isinstance(value, dict):
             raise ValueError
         return parse(value) if parse else cast("object", value)
+    except UnusableAnswer as error:
+        reason = error.reason
     except ValueError, RecursionError:
         pass
     raise UnusableAnswer(reason)
