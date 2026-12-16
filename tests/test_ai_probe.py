@@ -165,6 +165,7 @@ def slow() -> AWSResponse:
         (answered, {"parse": bug}, "KeyError"),
         (answered, {"prompt": ""}, "ValueError"),
         (answered, {"promtp": CANARY}, "TypeError"),
+        (answered, {"metadata": {"user_id": None}}, "ValueError"),
         (slow, {"timeout": 0.1}, "timeout"),
     ],
 )

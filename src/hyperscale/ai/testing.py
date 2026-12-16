@@ -49,8 +49,10 @@ class AIFake:
     """Plays the model and the credit service for one test.
 
     ``answer`` is what the model answers, or a function of the action and the
-    prompt that returns it. The function may raise AIUnavailable or
-    UnusableAnswer. ``fail_with`` makes every call fail in that way instead.
+    prompt that returns it. It must be a dict that JSON can hold, with each field
+    that a dict schema requires at its top level. The function may raise
+    AIUnavailable or UnusableAnswer. ``fail_with`` makes every call fail in that
+    way instead.
     """
 
     def __init__(self) -> None:
@@ -115,6 +117,12 @@ class AIFake:
                 "ai_fake.answer must be a dict, or a function that returns one, "
                 f"not {type(answer).__name__}."
             )
+        required = call.output.get("required") if isinstance(call.output, dict) else ()
+        for name in required or ():
+            if name not in answer:
+                pytest.fail(
+                    f"ai_fake.answer has no {name!r}, which the schema requires."
+                )
         return whole_reply(cast("dict[str, Any]", answer))
 
     def _unusable(self, reason: str) -> Reply:

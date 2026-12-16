@@ -173,7 +173,10 @@ NESTED: dict[str, Any] = {
 def test_every_object_is_closed_as_bedrock_insists(
     aws: FakeAWS, schema: dict[str, Any]
 ) -> None:
-    """So an app may leave `additionalProperties` out, and no fake minds."""
+    """pydantic-ai adds `additionalProperties` where `type` is exactly "object".
+
+    Where it doesn't, the fakes refuse the schema: see test_schemas.py.
+    """
     assert "additionalProperties" not in json.dumps(schema)
 
     send(request(schema=schema))

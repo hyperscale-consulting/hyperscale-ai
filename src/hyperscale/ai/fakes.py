@@ -51,53 +51,79 @@ def whole_reply(answer: dict[str, Any]) -> Reply:
     return Reply(json.dumps(answer), "end_turn", Usage(0, 0, 0, 0), "fake")
 
 
+# Keywords that hold schemas by name, and those that hold a list of them.
+_MAPS = ("properties", "patternProperties", "$defs")
+_LISTS = ("prefixItems", "anyOf", "allOf", "oneOf")
+
+
 def check_schema(schema: dict[str, Any]) -> None:
-    """Raise ValueError for an object that Bedrock would be sent left open.
+    """Raise ValueError for a schema that would fail with a real model.
 
     Bedrock wants `additionalProperties: false` on every object. pydantic-ai adds
     it, but only where `type` is exactly "object", and it doesn't look inside an
-    object or an array whose `type` is missing or a list.
+    object or an array whose `type` is missing or a list. It also adds it to an
+    object that is meant to have other keys, which then come back empty.
     """
     _check_node(schema, "#", reached=True)
 
 
 def _check_node(node: object, path: str, *, reached: bool) -> None:
     """``reached`` is whether pydantic-ai gets as far as this part."""
-    if not isinstance(node, dict):
+    if isinstance(node, bool):
         return
+    if not isinstance(node, dict):
+        raise ValueError(f"What is at {path} in the output schema isn't a schema.")
     schema = cast("dict[str, Any]", node)
     kind = schema.get("type")
     kinds = cast("list[Any]", kind) if isinstance(kind, list) else [kind]
-    is_object = "object" in kinds or (kind is None and "properties" in schema)
-    closed = schema.get("additionalProperties") is False
-    if is_object and not closed and not (reached and kind == "object"):
+    if "object" in kinds or (kind is None and schema.get("properties") is not None):
+        _check_object(schema, path, closed_for_us=reached and kind == "object")
+    reached_by = {
+        "properties": reached and kind == "object",
+        "patternProperties": reached and kind == "object",
+        "items": reached and kind == "array",
+        "prefixItems": reached and kind == "array",
+        "contains": False,
+        "anyOf": reached,
+        "allOf": reached,
+        "oneOf": reached,
+        "$defs": reached and path == "#",
+    }
+    for keyword, child_reached in reached_by.items():
+        if schema.get(keyword) is None:
+            continue
+        for child_path, child in _children(keyword, schema[keyword], path):
+            _check_node(child, child_path, reached=child_reached)
+
+
+def _check_object(schema: dict[str, Any], path: str, *, closed_for_us: bool) -> None:
+    others = schema.get("additionalProperties")
+    if isinstance(others, dict) or (others is True and not schema.get("properties")):
+        raise ValueError(
+            f"The object at {path} in the output schema has keys that the model "
+            "would choose, as a dict[str, int] does. They never come back. Use a "
+            'list of objects instead, and leave out "additionalProperties".'
+        )
+    if others is not False and not closed_for_us:
         raise ValueError(
             f"The object at {path} in the output schema needs "
             '"additionalProperties": false. It is added for you only where "type" is '
             '"object", and not inside anything whose "type" is missing or a list.'
         )
-    for keyword, child_reached in {
-        "properties": reached and kind == "object",
-        "patternProperties": reached and kind == "object",
-        "items": reached and kind == "array",
-        "prefixItems": reached and kind == "array",
-        "anyOf": reached,
-        "allOf": reached,
-        "oneOf": reached,
-        "$defs": reached and path == "#",
-    }.items():
-        where = f"{path}/{keyword}"
-        for child_path, child in _children(keyword, schema.get(keyword), where):
-            _check_node(child, child_path, reached=child_reached)
 
 
 def _children(keyword: str, value: object, path: str) -> Iterator[tuple[str, object]]:
     """The schemas under a keyword, each with its JSON pointer."""
-    if isinstance(value, list):
-        for index, child in enumerate(cast("list[object]", value)):
-            yield f"{path}/{index}", child
-    elif keyword == "items":
-        yield path, value
-    elif isinstance(value, dict):
+    path = f"{path}/{keyword}"
+    if keyword in _MAPS:
+        if not isinstance(value, dict):
+            raise ValueError(f"What is at {path} in the output schema isn't a dict.")
         for name, child in cast("dict[str, object]", value).items():
             yield f"{path}/{name.replace('~', '~0').replace('/', '~1')}", child
+    elif keyword in _LISTS or (keyword == "items" and isinstance(value, list)):
+        if not isinstance(value, list | tuple):
+            raise ValueError(f"What is at {path} in the output schema isn't a list.")
+        for index, child in enumerate(cast("list[object]", value)):
+            yield f"{path}/{index}", child
+    else:
+        yield path, value

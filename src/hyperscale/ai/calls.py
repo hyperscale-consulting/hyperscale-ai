@@ -22,6 +22,7 @@ from typing import Any
 from typing import cast
 from typing import overload
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from asgiref.sync import sync_to_async
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
 type Prompt = str | Sequence[Part]
-type Metadata = Mapping[str, int | str]
+type Metadata = Mapping[str, int | str | UUID]
 type Output = dict[str, Any] | type[BaseModel]
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,7 @@ class Call:
     instructions: str = field(repr=False)
     prompt: tuple[Part, ...] = field(repr=False)  # with any blank text left out
     output: Output = field(repr=False)
-    metadata: Metadata = field(repr=False)
+    metadata: dict[str, int | str] = field(repr=False)  # as it is sent
 
 
 # A reservation lasts ten minutes, and has to be settled within it.
@@ -126,10 +127,11 @@ def run(
     given, turns that into the result. It refuses an answer with ValueError, or
     with UnusableAnswer to give a reason of its own. Only the reason is kept.
 
-    ``timeout`` is in seconds and covers the whole model request, up to 540.
+    ``metadata`` goes to the credit service. ``timeout`` is in seconds and covers
+    the whole model request, up to 540.
 
     Raises InsufficientCredits, AIUnavailable or UnusableAnswer, or ValueError
-    for a prompt or timeout that can't be used.
+    for a prompt, metadata or timeout that can't be used.
     """
     _refuse_event_loop()
     choice = config.choose_model(action)
@@ -141,7 +143,7 @@ def run(
         timeout=timeout,
         metadata=metadata,
     )
-    metered = _reserve(action, choice, metadata)
+    metered = _reserve(choice, request)
     # Kept here, as `asyncio.run` can be interrupted after the model answers.
     replies: list[Reply | NoAnswer] = []
 
@@ -220,7 +222,7 @@ async def arun(
         timeout=timeout,
         metadata=metadata,
     )
-    reserving = _in_thread(partial(_reserve, action, choice, metadata))
+    reserving = _in_thread(partial(_reserve, choice, request))
     cancelled = await _finish(reserving)
     if cancelled:
         if not reserving.exception():
@@ -269,8 +271,25 @@ def build_request(
         max_tokens=MAX_TOKENS[action.budget_tier],
         timeout=timeout,
         effort=action.effort,
-        call=Call(action, instructions, parts, output, metadata or {}),
+        call=Call(action, instructions, parts, output, _clean_metadata(metadata)),
     )
+
+
+def _clean_metadata(metadata: Metadata | None) -> dict[str, int | str]:
+    """Metadata as JSON can hold it. Raises ValueError for what it can't."""
+    # Typed Any, as a primary key is in Django: it may be anything at all.
+    given: dict[Any, Any] = dict(metadata or {})
+    cleaned: dict[str, int | str] = {}
+    for key, value in given.items():
+        if not isinstance(key, str):
+            raise ValueError(f"The metadata key {key!r} isn't a str.")
+        if not isinstance(value, int | str | UUID):
+            raise ValueError(
+                f"The metadata for {key!r} must be an int, a str or a UUID, "
+                f"not {type(value).__name__}."
+            )
+        cleaned[key] = str(value) if isinstance(value, UUID) else value
+    return cleaned
 
 
 def _refuse_event_loop() -> None:
@@ -369,20 +388,20 @@ class _Metered:
         )
 
 
-def _reserve(
-    action: Action, choice: ModelChoice, metadata: Metadata | None
-) -> _Metered:
+def _reserve(choice: ModelChoice, request: Request) -> _Metered:
+    call = request.call
+    assert call
     facts = {
-        "action": action.name,
+        "action": call.action.name,
         "model": choice.model_id,
         "residency": choice.residency,
     }
     try:
         reservation = credits.reserve(
-            operation=action.name,
+            operation=call.action.name,
             model_key=choice.model_key,
-            pricing_tier=action.budget_tier,
-            metadata=metadata or {},
+            pricing_tier=call.action.budget_tier,
+            metadata=call.metadata,
         )
     except CreditServiceError as error:
         failure = error

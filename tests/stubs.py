@@ -8,6 +8,7 @@ import uuid
 from binascii import crc32
 from collections.abc import Callable
 from collections.abc import Iterator
+from datetime import date
 from typing import Any
 
 import boto3
@@ -15,6 +16,7 @@ import requests
 from botocore.awsrequest import AWSPreparedRequest
 from botocore.awsrequest import AWSResponse
 from botocore.compat import HTTPHeaders
+from django.utils.translation import gettext_lazy
 
 from hyperscale.ai import Action
 from hyperscale.ai.config import ModelChoice
@@ -29,6 +31,13 @@ USAGE = {
     "cacheWriteInputTokens": 30,
 }
 AWS_REQUEST_ID = "aws-request-1"
+
+
+# None of these can be sent to the credit service. Each is under "object_id".
+BAD_METADATA: list[dict[str, Any]] = [
+    {"object_id": value}
+    for value in (None, gettext_lazy("canary"), 1.5, ["canary"], date(2026, 1, 1))
+]
 
 
 def action(**fields: Any) -> Action:

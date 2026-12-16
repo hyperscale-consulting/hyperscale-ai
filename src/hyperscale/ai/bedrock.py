@@ -50,7 +50,7 @@ class Request:
     max_tokens: int
     timeout: float
     effort: Effort | None = None  # beats the central setting's
-    # Not sent. The fakes need it.
+    # Not sent. The credit service and the fakes need it.
     call: Call | None = field(default=None, repr=False, compare=False)
 
 

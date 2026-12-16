@@ -1,8 +1,10 @@
 import asyncio
+import json
 import logging
 import threading
 import time
 import traceback
+import uuid
 from collections.abc import Awaitable
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -33,6 +35,7 @@ from hyperscale.ai.bedrock import Usage
 from hyperscale.ai.config import ModelChoice
 from tests.stubs import action
 from tests.stubs import answered
+from tests.stubs import BAD_METADATA
 from tests.stubs import choice
 from tests.stubs import delta
 from tests.stubs import FakeAWS
@@ -192,6 +195,40 @@ def test_metadata_is_optional(credit: FakeCredits, model: FakeSend, how: str) ->
     call(how)
 
     assert credit.body("reserve")["metadata"] == {}
+
+
+@both
+def test_metadata_is_sent_as_json(
+    credit: FakeCredits, model: FakeSend, how: str
+) -> None:
+    pk = uuid.uuid4()
+
+    call(how, metadata={"user_id": pk, "object_id": 7, "kind": "draft"})
+
+    body = json.loads(json.dumps(credit.body("reserve")))
+    assert body["metadata"] == {"user_id": str(pk), "object_id": 7, "kind": "draft"}
+
+
+@both
+@pytest.mark.parametrize("metadata", BAD_METADATA)
+def test_bad_metadata_is_refused_before_reserving(
+    credit: FakeCredits, model: FakeSend, how: str, metadata: Any
+) -> None:
+    error = failure(ValueError, how, metadata=metadata)
+
+    assert "'object_id'" in str(error)
+    assert "canary" not in str(error)
+    assert (credit.calls, model.calls) == ([], [])
+
+
+@both
+def test_metadata_keys_are_strings(credit: FakeCredits, how: str) -> None:
+    metadata: Any = {7: "canary"}
+
+    error = failure(ValueError, how, metadata=metadata)
+
+    assert "7" in str(error) and "canary" not in str(error)
+    assert credit.calls == []
 
 
 @both

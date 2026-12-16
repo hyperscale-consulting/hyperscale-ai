@@ -2,6 +2,7 @@ import asyncio
 import logging
 import subprocess
 import sys
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -22,6 +23,7 @@ from hyperscale.ai.config import SettingCache
 from hyperscale.ai.config import uses_fake
 from hyperscale.ai.content import Part
 from tests.stubs import action
+from tests.stubs import BAD_METADATA
 from tests.stubs import FakeAWS
 from tests.stubs import FakeCredits
 
@@ -202,6 +204,18 @@ TOO_BIG = Image(bytes(3_750_001), "image/png")
 def test_fake_refuses_what_bedrock_refuses(how: str, prompt: Any) -> None:
     with pytest.raises(ValueError):
         call(how, prompt=prompt)
+
+    assert asked == []
+
+
+@both
+def test_metadata_is_checked(how: str) -> None:
+    assert call(how, metadata={"user_id": uuid.uuid4()}) == {"ok": True}
+    asked.clear()
+
+    for metadata in BAD_METADATA:
+        with pytest.raises(ValueError, match="'object_id'"):
+            call(how, metadata=metadata)
 
     assert asked == []
 

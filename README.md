@@ -106,6 +106,7 @@ app's residency. The AWS account also needs access to each model.
 Define each action once, at module level:
 
 ```python
+from django.contrib.auth.decorators import login_required
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from pydantic import BaseModel
@@ -120,12 +121,16 @@ class Reply(BaseModel):
     body: str
 
 
+@login_required
 def draft_reply(request: HttpRequest) -> HttpResponse:
+    message = request.POST.get("message", "")
+    if not message.strip():  # or `run` would raise ValueError
+        return render(request, "write_something.html", status=400)
     try:
         reply = ai.run(
             DRAFT_REPLY,
             instructions="Draft a short, friendly reply to this customer.",
-            prompt=request.POST["message"],
+            prompt=message,
             output=Reply,
             metadata={"user_id": request.user.pk},
         )
@@ -144,21 +149,30 @@ def draft_reply(request: HttpRequest) -> HttpResponse:
 - `output` is a pydantic model, or a JSON schema if you want a dict.
 - `parse` is optional. It turns the answer into your result, and refuses one
   with `ValueError`, or with `UnusableAnswer("your_code")`.
-- `metadata` goes to the credit service with the reservation. Use IDs only.
+- `metadata` goes to the credit service with the reservation. Its keys are
+  strings, and its values are `int`, `str` or `UUID` (sent as a string). Use IDs
+  only. Anything else raises `ValueError`. That includes `None`, which is the
+  `pk` of a user who isn't logged in.
 - `timeout` is in seconds. The default is 30 and the most is 540.
 
 Check an answer as you would a user's input. Limits such as `minimum` and
-`maxItems` reach the model only as hints. An object can hold only the fields you
-name, so a `dict[str, int]` always comes back empty: use a list instead.
+`maxItems` reach the model only as hints.
 
-Bedrock wants `"additionalProperties": false` on every object in a JSON schema.
-The library adds it where `type` is `"object"`. Add it yourself to an object
-with no `type`, or a list such as `["object", "null"]`, and to any object inside
-one. Both fakes raise `ValueError` if you forget.
+Some schemas don't work with the real models:
 
-Claude refuses a schema that is recursive, or that has more than 24 optional
-fields or 16 fields of mixed types. The fakes don't check for that, but
-[`ai_probe`](#try-the-real-models) will find it.
+- **Keys that the model chooses**, as in a `dict[str, int]` field. They never
+  come back, and you pay for the answer. Use a list of objects instead.
+- **Open objects.** Bedrock wants `"additionalProperties": false` on every
+  object. The library adds it for you where `type` is exactly `"object"`. Add it
+  yourself to an object with no `type`, or with a list such as
+  `["object", "null"]`. Do the same for every object inside one of those, or
+  inside an array like it: for example, a plain object in the `items` of a
+  `["array", "null"]`.
+- **Large or recursive schemas.** Claude refuses a schema that is recursive, or
+  that has more than 24 optional fields or 16 fields of mixed types.
+
+In development and in tests, the first two raise `ValueError`. Only
+[`ai_probe`](#try-the-real-models) finds the third.
 
 ### In async code and background jobs
 
@@ -211,8 +225,8 @@ Every error is an `AIError`, with a short code in `reason`.
 | `AIUnavailable` | no setting, credit service fault, or the model refused, timed out or was throttled | no |
 | `UnusableAnswer` | the model answered, but it was cut off, refused or didn't parse | yes |
 
-Nothing is retried. A prompt or timeout that can't be used raises `ValueError`
-before any credits are reserved.
+Nothing is retried. A prompt, `metadata` or timeout that can't be used raises
+`ValueError` before any credits are reserved.
 
 ### Images and documents
 
@@ -287,10 +301,10 @@ credit service, with `DEBUG` on or off, and needs no settings:
 from hyperscale.ai import UnusableAnswer
 
 
-def test_drafts_a_reply(client, ai_fake):
+def test_drafts_a_reply(admin_client, ai_fake):
     ai_fake.answer = {"subject": "Hello", "body": "Thanks for writing."}
 
-    response = client.post("/reply/", {"message": "Where is my order?"})
+    response = admin_client.post("/reply/", {"message": "Where is my order?"})
 
     assert b"Thanks for writing." in response.content
     [call] = ai_fake.calls
@@ -298,10 +312,10 @@ def test_drafts_a_reply(client, ai_fake):
     assert ai_fake.reservations[0].outcome == "settled"
 
 
-def test_says_when_there_is_no_usable_answer(client, ai_fake):
+def test_says_when_there_is_no_usable_answer(admin_client, ai_fake):
     ai_fake.fail_with = UnusableAnswer("cut_off")
 
-    response = client.post("/reply/", {"message": "Where is my order?"})
+    response = admin_client.post("/reply/", {"message": "Where is my order?"})
 
     assert response.status_code == 503
 ```
@@ -311,15 +325,18 @@ def test_says_when_there_is_no_usable_answer(client, ai_fake):
 - `fail_with`: an `AIError` for every call to end in.
 - `credits_exhausted`: set it to `True` to have reservations refused.
 - `calls`: what reached the model. Each has `action`, `instructions`, `prompt`
-  (always a tuple), `output` and `metadata`.
+  (always a tuple), `output` and `metadata` (as it would be sent).
 - `reservations`: each has `model_key`, `tier` and `outcome`, which is `open`,
   `settled` or `cancelled`.
 
-The fixture fails the test if a reservation is left open, or if `answer` isn't
-something a model could answer. It never reads the model setting, even if one is
-configured, so every `model_key` is a placeholder such as
-`bedrock:global.anthropic.fake-balanced`. It does use the app's residency, if
-that's set.
+The fixture fails the test if a reservation is left open. It also fails it if
+`answer` isn't a dict that JSON can hold, or if it lacks a field that a dict
+schema requires at its top level. It checks nothing else against a dict schema.
+A pydantic model checks the answer itself, as for real.
+
+The fixture never reads the model setting, even if one is configured, so every
+`model_key` is a placeholder such as `bedrock:global.anthropic.fake-balanced`. It
+does use the app's residency, if that's set.
 
 ## Try the real models
 
@@ -353,8 +370,11 @@ FAIL summarise_contract AccessDeniedException
 
 Run it as the app's own role, with its real settings, to test its permissions
 too. It uses no credits, but AWS charges for the requests. It exits with 1 if a
-probe fails or an action has none (`NO PROBE`). It finds the actions that your
-URLconf or your probes module imports.
+probe fails or an action has none (`NO PROBE`).
+
+The command imports only your URLconf and your probes module. If an action is
+defined anywhere else, such as in a background job, it isn't found and nothing
+warns you. So import those modules in your probes module.
 
 - `--action NAME` tries one action.
 - `--stream` streams, as `arun` does. That needs its own AWS permission.
@@ -374,6 +394,7 @@ fails they also hold the AWS request ID and the start of AWS's error message.
 | `ai.settle_failed` | ERROR | the app got its answer, but the customer wasn't charged |
 | `ai.cancel_failed` | WARNING | the reservation will expire by itself |
 | `ai.setting_refresh_failed` | ERROR | the model setting couldn't be read |
+| `ai.fake_failed` | ERROR | your development fake raised an error, or didn't return a dict |
 
 The details are in each record's extra fields, so use a formatter that shows
 them.

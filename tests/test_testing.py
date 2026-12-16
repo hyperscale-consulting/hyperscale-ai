@@ -2,6 +2,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,6 +24,7 @@ from hyperscale.ai.content import Part
 from hyperscale.ai.testing import AIFake
 from hyperscale.ai.testing import FakeReservation
 from tests.stubs import action
+from tests.stubs import BAD_METADATA
 from tests.stubs import FakeAWS
 from tests.stubs import FakeCredits
 
@@ -163,6 +165,20 @@ def test_a_bad_prompt_is_refused(ai_fake: AIFake, how: str, prompt: Any) -> None
 
 
 @both
+def test_metadata_is_shown_as_it_would_be_sent(ai_fake: AIFake, how: str) -> None:
+    ai_fake.answer = {"ok": True}
+    pk = uuid.uuid4()
+
+    call(how, metadata={"user_id": pk, "object_id": 7})
+    for metadata in BAD_METADATA:
+        assert "'object_id'" in str(failure(ValueError, how, metadata=metadata))
+
+    [made] = ai_fake.calls
+    assert made.metadata == {"user_id": str(pk), "object_id": 7}
+    assert len(ai_fake.reservations) == 1
+
+
+@both
 def test_a_schema_that_bedrock_would_refuse(ai_fake: AIFake, how: str) -> None:
     ai_fake.answer = {"ok": True}
 
@@ -238,7 +254,8 @@ import asyncio, pytest
 from hyperscale.ai import Action, AIError, arun, run
 
 DRAFT = Action("draft", model_class="balanced", budget_tier="small")
-ASK = {"instructions": "", "prompt": "a", "output": {"type": "object"}}
+SCHEMA = {"type": "object", "required": ["ok"]}
+ASK = {"instructions": "", "prompt": "a", "output": SCHEMA}
 
 def call(how):
     try:
@@ -268,7 +285,7 @@ def test_ai_fake_fails_on_an_unclosed_reservation(app: pytest.Pytester) -> None:
         "    loop = asyncio.new_event_loop()\n"
         "    def answer(action, prompt):\n"
         "        loop.stop()  # before it can settle\n"
-        "        return {}\n"
+        "        return {'ok': True}\n"
         "    ai_fake.answer = answer\n"
         "    task = loop.create_task(arun(DRAFT, **ASK))\n"
         "    loop.run_forever()\n"
@@ -288,7 +305,8 @@ def test_ai_fake_fails_on_an_unclosed_reservation(app: pytest.Pytester) -> None:
         ("None", "Set ai_fake.answer*"),
         ("['a']", "*must be a dict*not list*"),
         ("lambda action, prompt: 'a'", "*must be a dict*not str*"),
-        ("{'a': object()}", "*TypeError*not JSON serializable*"),
+        ("{'why': 1}", "*has no 'ok'*"),
+        ("{'ok': object()}", "*TypeError*not JSON serializable*"),
         ("lambda action, prompt: {}['key']", "*KeyError: 'key'*"),
         ("lambda action, prompt: pytest.fail('my own')", "*my own*"),
     ],

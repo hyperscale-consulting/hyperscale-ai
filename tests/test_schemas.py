@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from pydantic import BaseModel
+from pydantic_ai.exceptions import UserError
 from pytest_django.fixtures import Settings
 
 from hyperscale.ai import Action
@@ -35,6 +36,9 @@ def list_of(items: dict[str, Any], kind: Any = "array") -> dict[str, Any]:
     return {"type": kind, "items": items}
 
 
+IN_CONTAINS: dict[str, Any] = {"type": "array", "contains": OPEN}
+
+
 class Line(BaseModel):
     amount: int
 
@@ -49,7 +53,14 @@ LEFT_OPEN: dict[str, dict[str, Any]] = {
     "#": NULLABLE,
     "#/properties/a": holding(a=NULLABLE),
     "#/properties/b": holding(a=CLOSED, b=UNTYPED),
-    "#/properties/c": holding(c=NULLABLE | {"additionalProperties": True}),
+    "#/properties/c": holding(
+        c={
+            "type": ["object", "null"],
+            "properties": {"a": {"type": "string"}},
+            "additionalProperties": True,
+        }
+    ),
+    "#/properties/c/contains": holding(c={"contains": OPEN}),
     "#/properties/d~1e": holding(**{"d/e": NULLABLE}),
     "#/properties/a/items": holding(a=list_of(UNTYPED)),
     "#/properties/a/prefixItems/1": holding(
@@ -81,12 +92,42 @@ FINE: dict[str, dict[str, Any]] = {
     "union": holding(a={"anyOf": [OPEN, {"type": "null"}]}),
     "union beside a type": OPEN | {"allOf": [OPEN, CLOSED]},
     "definitions": holding(a={"$ref": "#/$defs/Line"}) | {"$defs": {"Line": OPEN}},
-    "open on purpose": OPEN | {"additionalProperties": NULLABLE},
+    "open, but with fields": holding(a={}) | {"additionalProperties": True},
+    "closed, in contains": holding(a={"contains": CLOSED}),
     "nullable but closed": holding(a=NULLABLE | {"additionalProperties": False}),
     "untyped but closed": holding(a=UNTYPED | {"additionalProperties": False}),
     "a field called properties": holding(properties={"type": "string"}),
     "a default is not a schema": holding(a={"type": "string", "default": UNTYPED}),
     "pydantic": Invoice.model_json_schema(),
+}
+
+
+class Counts(BaseModel):
+    by_day: dict[str, int]
+
+
+class Anything(BaseModel):
+    extra: dict[str, Any]
+
+
+# Objects whose keys the model would choose, which pydantic-ai doesn't allow it to.
+MAPS: dict[str, dict[str, Any]] = {
+    "#": {"type": "object", "additionalProperties": {"type": "string"}},
+    "#/properties/a": holding(a=OPEN | {"additionalProperties": True}),
+    "#/properties/b": holding(b=holding(c={}) | {"additionalProperties": OPEN}),
+    "#/properties/c": holding(c=NULLABLE | {"additionalProperties": OPEN}),
+    "#/properties/by_day": Counts.model_json_schema(),
+    "#/properties/extra": Anything.model_json_schema(),
+}
+# pydantic-ai refuses these before it sends anything.
+MALFORMED: dict[str, dict[str, Any]] = {
+    "#/properties": {"type": "object", "properties": []},
+    "#/properties/a/properties": holding(
+        a={"properties": [], "additionalProperties": False}
+    ),
+    "#/properties/b/anyOf": holding(b={"anyOf": {}}),
+    "#/properties/c": holding(c="string"),
+    "#/$defs": holding() | {"$defs": []},
 }
 
 asked: list[Action] = []
@@ -122,6 +163,41 @@ def test_an_object_left_open_is_refused(how: str, path: str) -> None:
 
 
 @both
+@pytest.mark.parametrize("path", MAPS)
+@pytest.mark.usefixtures("fake_in_use")
+def test_a_map_is_refused(how: str, path: str) -> None:
+    with pytest.raises(ValueError, match="Use a list") as caught:
+        call(how, MAPS[path])
+
+    assert f" {path} " in str(caught.value)
+    assert asked == []
+
+
+@pytest.mark.usefixtures("fake_in_use")
+def test_a_map_in_a_pydantic_model_is_refused() -> None:
+    with pytest.raises(ValueError, match="Use a list"):
+        run(action(), instructions="", prompt="a", output=Counts)
+
+
+@both
+@pytest.mark.parametrize("path", MALFORMED)
+@pytest.mark.usefixtures("fake_in_use")
+def test_a_malformed_schema_is_refused(how: str, path: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        call(how, MALFORMED[path])
+
+    assert f" {path} " in str(caught.value)
+    assert asked == []
+
+
+@both
+@pytest.mark.usefixtures("fake_in_use")
+def test_an_open_object_in_an_arrays_contains_is_refused(how: str) -> None:
+    with pytest.raises(ValueError, match=" #/properties/a/contains "):
+        call(how, holding(a=IN_CONTAINS))
+
+
+@both
 @pytest.mark.parametrize("name", FINE)
 @pytest.mark.usefixtures("fake_in_use")
 def test_an_object_that_pydantic_ai_closes_is_not(how: str, name: str) -> None:
@@ -133,9 +209,9 @@ def test_an_object_that_pydantic_ai_closes_is_not(how: str, name: str) -> None:
 # If one of these fails after an upgrade, pydantic-ai closes different objects now.
 
 
-def sent(aws: FakeAWS, schema: dict[str, Any]) -> Any:
+def sent(aws: FakeAWS, schema: dict[str, Any], **model: str) -> Any:
     request = Request("", ("a",), schema, 100, 30)
-    asyncio.run(bedrock.send(choice(), request, stream=False))
+    asyncio.run(bedrock.send(choice(**model), request, stream=False))
     output = aws.sent["outputConfig"]["textFormat"]["structure"]["jsonSchema"]
     return json.loads(output["schema"])
 
@@ -164,3 +240,33 @@ def test_pydantic_ai_does_close_them_all(aws: FakeAWS, name: str) -> None:
 
     assert objects
     assert all(node["additionalProperties"] is False for node in objects)
+
+
+@pytest.mark.parametrize("path", [path for path in MAPS if path != "#/properties/c"])
+def test_pydantic_ai_does_allow_a_map_no_keys(aws: FakeAWS, path: str) -> None:
+    node = sent(aws, MAPS[path])
+
+    for step in path.split("/")[1:]:
+        node = node[step]
+
+    assert node["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("path", MALFORMED)
+def test_pydantic_ai_does_refuse_it(aws: FakeAWS, path: str) -> None:
+    with pytest.raises(UserError, match="Invalid JSON Schema"):
+        sent(aws, MALFORMED[path])
+
+    assert aws.requests == []
+
+
+def test_pydantic_ai_sends_contains_to_some_models(aws: FakeAWS) -> None:
+    """It takes it out for Claude, but the central setting may name another model."""
+    schema = holding(a=IN_CONTAINS)
+
+    claude = sent(aws, schema)
+    aws.requests.clear()
+    ministral = sent(aws, schema, model_id="mistral.ministral-3-8b-instruct")
+
+    assert "contains" not in claude["properties"]["a"]
+    assert ministral["properties"]["a"]["contains"] == OPEN

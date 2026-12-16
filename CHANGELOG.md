@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds, and the last good value is kept when a refresh fails.
 - `hyperscale.ai.run` and `hyperscale.ai.arun`: reserve credits, call Bedrock
   once, then settle or cancel. An answer the app can't use is still settled.
-  `arun` streams, and cancelling it cancels the reservation.
+  `arun` streams, and cancelling it cancels the reservation. `metadata` may hold
+  `int`, `str` and `UUID` values, and is checked before reserving.
 - `hyperscale.ai.Image`, `Document` and `CachePoint`, for prompts that are more
   than text. Prompts over Bedrock's limits are refused before reserving.
 - `hyperscale.ai.warm`: load boto3, pydantic-ai and the AWS credentials at
@@ -25,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls when no model setting is configured. Credits are faked too.
 - `ai_fake`: a pytest fixture that plays the model and the credit service. It
   fails a test that leaves a reservation open.
-- Both fakes raise `ValueError` for an output schema with an object that Bedrock
-  would be sent without `additionalProperties: false`.
+- Both fakes raise `ValueError` for an output schema that wouldn't work with a
+  real model: one with an open object, or with keys that the model chooses.
 - `manage.py ai_probe`: send each action's sample request to its real model,
   without using credits.
 - The errors `AIError`, `InsufficientCredits`, `AIUnavailable` and
