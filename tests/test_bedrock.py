@@ -24,6 +24,7 @@ from opentelemetry.trace import NoOpTracer
 from opentelemetry.trace import NoOpTracerProvider
 from opentelemetry.trace import Span
 from opentelemetry.trace import Tracer
+from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from urllib3.exceptions import ProtocolError
@@ -148,6 +149,46 @@ def test_the_callers_schema_is_not_changed(aws: FakeAWS) -> None:
     send(request(schema=schema))
 
     assert schema == before
+
+
+class Line(BaseModel):
+    amount: int
+
+
+class Invoice(BaseModel):
+    lines: list[Line]
+    largest: Line | None
+
+
+NESTED: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "a": {"type": "object", "properties": {"b": {"type": "string"}}},
+        "c": {"type": "array", "items": {"type": "object", "properties": {}}},
+    },
+}
+
+
+@pytest.mark.parametrize("schema", [NESTED, Invoice.model_json_schema()])
+def test_every_object_is_closed_as_bedrock_insists(
+    aws: FakeAWS, schema: dict[str, Any]
+) -> None:
+    """So an app may leave `additionalProperties` out, and no fake minds."""
+    assert "additionalProperties" not in json.dumps(schema)
+
+    send(request(schema=schema))
+
+    output = aws.sent["outputConfig"]["textFormat"]["structure"]["jsonSchema"]
+    found: list[Any] = []
+
+    def note_objects(value: dict[str, Any]) -> dict[str, Any]:
+        if value.get("type") == "object":
+            found.append(value.get("additionalProperties"))
+        return value
+
+    json.loads(output["schema"], object_hook=note_objects)
+    assert found == [False] * json.dumps(schema).count('"object"')
+    assert len(found) > 1
 
 
 @pytest.mark.parametrize(

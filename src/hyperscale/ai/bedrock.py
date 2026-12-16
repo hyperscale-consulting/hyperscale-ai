@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.models.bedrock import BedrockModelSettings
 
+    from hyperscale.ai.calls import Call
+
 # pydantic-ai reads these when it loads.
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")
@@ -48,6 +50,8 @@ class Request:
     max_tokens: int
     timeout: float
     effort: Effort | None = None  # beats the central setting's
+    # Not sent. The fakes need it.
+    call: Call | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -90,8 +94,11 @@ def warm() -> None:
     """Load boto3, pydantic-ai and the AWS credentials now.
 
     Otherwise the first call does, out of its own timeout, and that can take
-    seconds. It does nothing about credentials that can't be loaded.
+    seconds. It does nothing about credentials that can't be loaded, or when
+    the app's development fake is in use.
     """
+    if config.uses_fake():
+        return
     with _making_a_client:
         _import_libraries()
         from botocore.exceptions import BotoCoreError
@@ -106,6 +113,10 @@ async def send(choice: ModelChoice, request: Request, *, stream: bool) -> Reply:
     If it's cancelled when the whole answer has already arrived, it returns the
     answer, because that has been paid for.
     """
+    if config.uses_fake():
+        from hyperscale.ai import fakes
+
+        return await fakes.send(request)
     client = await _client_for_one_call(request.timeout)
     over = threading.Event()
 

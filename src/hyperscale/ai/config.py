@@ -82,8 +82,28 @@ class InvalidSetting(ValueError):
 
 def choose_model(action: Action) -> ModelChoice:
     """The model for this action. May fetch the setting, so it can block."""
+    if uses_fake():
+        return choose_for_a_fake(action)
     residency = effective_residency(action)
     return central_setting.get()[action.model_class, residency]
+
+
+def uses_fake() -> bool:
+    """Whether the app's development fake answers calls, and credits are faked."""
+    fake = getattr(settings, "HYPERSCALE_AI_FAKE", "")
+    return bool(settings.DEBUG and fake and not _has_setting())
+
+
+def choose_for_a_fake(action: Action) -> ModelChoice:
+    """`choose_model`, but for an app that may have nothing set.
+
+    It refuses the same actions. Its own model can't be mistaken for a real one.
+    """
+    residency = effective_residency(action, unset="global")
+    if _has_setting():
+        return central_setting.get()[action.model_class, residency]
+    model_id = f"{_route(residency)}anthropic.fake-{action.model_class}"
+    return ModelChoice(PROVIDER + model_id, model_id, residency, None, False)
 
 
 class SettingCache:
@@ -148,6 +168,10 @@ def _local_file() -> str:
 
 def _parameter() -> str:
     return getattr(settings, "HYPERSCALE_AI_PARAMETER", "")
+
+
+def _has_setting() -> bool:
+    return bool(_local_file() or _parameter())
 
 
 def _read_document() -> str:
@@ -228,11 +252,16 @@ def _parse_choice(value: object, residency: Residency, path: str) -> ModelChoice
     )
 
 
+def _route(residency: Residency) -> str:
+    """What a model ID starts with, to stay in this residency."""
+    return "" if residency == "uk" else f"{residency}."
+
+
 def _stays_within(model_id: str, residency: Residency) -> bool:
     """Whether the model ID is on the route for this residency, and no wider."""
     if not MODEL_ID.fullmatch(model_id):
         return False
-    prefix = "" if residency == "uk" else f"{residency}."
+    prefix = _route(residency)
     if not model_id.startswith(prefix):
         return False
     supplier, _, name = model_id.removeprefix(prefix).partition(".")

@@ -40,7 +40,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
-      - run: uv run pytest --cov=hyperscale.ai --cov-report=term-missing
+      # Not `pytest --cov`, which starts after pytest has loaded our own plugin.
+      - run: uv run coverage run --source=hyperscale.ai -m pytest
+      - run: uv run coverage report --show-missing
 
   # Libraries only: check the package builds and its metadata is valid.
   build:

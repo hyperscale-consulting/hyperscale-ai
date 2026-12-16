@@ -25,6 +25,9 @@ dependencies = [
     "requests>=2.32",
 ]
 
+[project.entry-points.pytest11]
+hyperscale_ai = "hyperscale.ai.testing"
+
 [project.urls]
 Homepage = "https://github.com/hyperscale-consulting/hyperscale-ai"
 Repository = "https://github.com/hyperscale-consulting/hyperscale-ai"

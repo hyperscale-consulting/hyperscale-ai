@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from contextvars import copy_context
 from dataclasses import asdict
 from dataclasses import dataclass
+from dataclasses import field
 from functools import partial
 from typing import Any
 from typing import cast
@@ -49,6 +50,18 @@ type Metadata = Mapping[str, int | str]
 type Output = dict[str, Any] | type[BaseModel]
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Call:
+    """What an app asked for."""
+
+    action: Action
+    instructions: str = field(repr=False)
+    prompt: tuple[Part, ...] = field(repr=False)  # with any blank text left out
+    output: Output = field(repr=False)
+    metadata: Metadata = field(repr=False)
+
 
 # A reservation lasts ten minutes, and has to be settled within it.
 MAX_TIMEOUT = 540
@@ -125,16 +138,17 @@ def run(
         prompt=prompt,
         output=output,
         timeout=timeout,
+        metadata=metadata,
     )
     metered = _reserve(action, choice, metadata)
     # Kept here, as `asyncio.run` can be interrupted after the model answers.
     replies: list[Reply | NoAnswer] = []
 
-    async def ask() -> None:
-        replies.append(await _ask(choice, request, stream=False))
+    async def keep_reply() -> None:
+        replies.append(await ask(choice, request, stream=False))
 
     try:
-        asyncio.run(ask())
+        asyncio.run(keep_reply())
     except asyncio.CancelledError:
         replies.append(NoAnswer("model_error", error_code="CancelledError"))
     except BaseException:  # such as KeyboardInterrupt
@@ -145,7 +159,7 @@ def run(
     metered.close(reply)
     if isinstance(reply, NoAnswer):
         raise AIUnavailable(reply.reason)
-    return _read(reply, output, parse)
+    return read(reply, output, parse)
 
 
 @overload
@@ -203,6 +217,7 @@ async def arun(
         prompt=prompt,
         output=output,
         timeout=timeout,
+        metadata=metadata,
     )
     reserving = _in_thread(partial(_reserve, action, choice, metadata))
     cancelled = await _finish(reserving)
@@ -213,7 +228,7 @@ async def arun(
         raise cancelled
     metered = reserving.result()
 
-    asking = asyncio.create_task(_ask(choice, request, stream=True))
+    asking = asyncio.create_task(ask(choice, request, stream=True))
     cancelled = await _finish(asking, stop=True)
     if not asking.cancelled() and not asking.exception():
         reply = asking.result()
@@ -227,7 +242,7 @@ async def arun(
         raise cancelled
     if isinstance(reply, NoAnswer):
         raise AIUnavailable(reply.reason)
-    return await sync_to_async(_read)(reply, output, parse)
+    return await sync_to_async(read)(reply, output, parse)
 
 
 def build_request(
@@ -237,17 +252,20 @@ def build_request(
     prompt: Prompt,
     output: Output,
     timeout: float,
+    metadata: Metadata | None = None,
 ) -> Request:
     """What to send for an action. Raises ValueError if it can't be sent."""
     if not 0 < timeout <= MAX_TIMEOUT:
         raise ValueError(f"timeout must be above 0 and at most {MAX_TIMEOUT} seconds.")
+    parts = clean(prompt)
     return Request(
         instructions=instructions,
-        parts=clean(prompt),
+        parts=parts,
         schema=output if isinstance(output, dict) else output.model_json_schema(),
         max_tokens=MAX_TOKENS[action.budget_tier],
         timeout=timeout,
         effort=action.effort,
+        call=Call(action, instructions, parts, output, metadata or {}),
     )
 
 
@@ -259,7 +277,7 @@ def _refuse_event_loop() -> None:
     raise RuntimeError("run() can't be used inside an event loop. Use `await arun()`.")
 
 
-async def _ask(
+async def ask(
     choice: ModelChoice, request: Request, *, stream: bool
 ) -> Reply | NoAnswer:
     """Call the model, for no longer than the request's timeout."""
@@ -383,7 +401,7 @@ def _describe(error: Exception) -> dict[str, Any]:
     return {"status": None, "error_code": type(error).__name__, "error_message": ""}
 
 
-def _read(reply: Reply, output: Output, parse: Callable[[Any], Any] | None) -> Any:
+def read(reply: Reply, output: Output, parse: Callable[[Any], Any] | None) -> Any:
     """The result in an answer. Raises UnusableAnswer if it has none."""
     if reply.stop not in USABLE_STOPS:
         raise UnusableAnswer(UNUSABLE_STOPS.get(reply.stop, "invalid_output"))

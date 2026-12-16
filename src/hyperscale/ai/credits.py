@@ -14,6 +14,8 @@ from typing import cast
 import requests
 from django.conf import settings
 
+from hyperscale.ai import config
+
 # To connect, then to read.
 TIMEOUT = (3.05, 10)
 # The ID goes into a URL.
@@ -102,6 +104,8 @@ def cancel(reservation: Reservation) -> None:
 def _post(
     path: str, idempotency_key: str, body: dict[str, Any] | None = None
 ) -> dict[str, Any]:
+    if config.uses_fake():
+        return {"reservation_id": "fake", "reserved_credits": 0}
     base_url = getattr(settings, "CREDIT_SERVICE_BASE_URL", "")
     api_key = getattr(settings, "CREDIT_SERVICE_API_KEY", "")
     try:

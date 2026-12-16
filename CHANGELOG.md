@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than text. Prompts over Bedrock's limits are refused before reserving.
 - `hyperscale.ai.warm`: load boto3, pydantic-ai and the AWS credentials at
   start-up.
+- `HYPERSCALE_AI_FAKE`: in `DEBUG`, a function of the app's own that answers
+  calls when no model setting is configured. Credits are faked too.
+- `ai_fake`: a pytest fixture that plays the model and the credit service. It
+  fails a test that leaves a reservation open.
+- `manage.py ai_probe`: send each action's sample request to its real model,
+  without using credits.
 - The errors `AIError`, `InsufficientCredits`, `AIUnavailable` and
   `UnusableAnswer`.
 - System checks `hyperscale_ai.E001` (an action wider than its app), `E002` (two

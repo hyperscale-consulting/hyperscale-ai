@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Any
 from typing import get_args
 from typing import Literal
@@ -60,6 +61,12 @@ def registered_actions() -> list[Action]:
     return list(_registry)
 
 
+def load_actions() -> None:
+    """Import the URLconf, as actions are defined beside the views that use them."""
+    if urlconf := getattr(settings, "ROOT_URLCONF", None):
+        import_module(urlconf)
+
+
 def unknown_values(action: Action) -> dict[str, Any]:
     """The fields whose value isn't one we know, for apps that don't type-check."""
     return {
@@ -73,17 +80,20 @@ def is_wider(residency: Residency, than: Residency) -> bool:
     return RESIDENCIES.index(residency) < RESIDENCIES.index(than)
 
 
-def app_residency() -> Residency | None:
-    """The app's residency, or None if it is unset or not one we know."""
-    value = getattr(settings, "HYPERSCALE_AI_RESIDENCY", None)
+def app_residency(unset: Residency | None = None) -> Residency | None:
+    """The app's residency: ``unset`` if it has none, None if we don't know it."""
+    value = getattr(settings, "HYPERSCALE_AI_RESIDENCY", None) or unset
     return next((known for known in RESIDENCIES if known == value), None)
 
 
-def effective_residency(action: Action) -> Residency:
-    """Where this action's data may be processed: its own residency, or the app's."""
+def effective_residency(action: Action, unset: Residency | None = None) -> Residency:
+    """Where this action's data may be processed: its own residency, or the app's.
+
+    ``unset`` is the app's residency if it has none.
+    """
     if unknown_values(action):
         raise AIUnavailable("invalid_action")
-    app = app_residency()
+    app = app_residency(unset)
     if app is None:
         raise AIUnavailable("no_model_setting")
     if action.residency is None:

@@ -1,4 +1,3 @@
-from importlib import import_module
 from typing import Any
 
 from django.conf import settings
@@ -7,6 +6,7 @@ from django.core.checks import Error
 
 from hyperscale.ai.actions import app_residency
 from hyperscale.ai.actions import is_wider
+from hyperscale.ai.actions import load_actions
 from hyperscale.ai.actions import registered_actions
 from hyperscale.ai.actions import RESIDENCIES
 from hyperscale.ai.actions import unknown_values
@@ -24,9 +24,7 @@ def check_actions(app_configs: object, **kwargs: Any) -> list[CheckMessage]:
 
     E005: no action with a value we don't know.
     """
-    # Actions are defined beside the views that use them, so load those first.
-    if urlconf := getattr(settings, "ROOT_URLCONF", None):
-        import_module(urlconf)
+    load_actions()
     actions = registered_actions()
     app = app_residency()
     errors: list[CheckMessage] = []
