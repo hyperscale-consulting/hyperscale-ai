@@ -150,6 +150,12 @@ def draft_reply(request: HttpRequest) -> HttpResponse:
 Check an answer as you would a user's input. Limits such as `minimum` and
 `maxItems` reach the model only as hints. An object can hold only the fields you
 name, so a `dict[str, int]` always comes back empty: use a list instead.
+
+Bedrock wants `"additionalProperties": false` on every object in a JSON schema.
+The library adds it where `type` is `"object"`. Add it yourself to an object
+with no `type`, or a list such as `["object", "null"]`, and to any object inside
+one. Both fakes raise `ValueError` if you forget.
+
 Claude refuses a schema that is recursive, or that has more than 24 optional
 fields or 16 fields of mixed types. The fakes don't check for that, but
 [`ai_probe`](#try-the-real-models) will find it.
@@ -266,7 +272,7 @@ def answer(action: Action, prompt: Sequence[Any]) -> dict[str, Any]:
 ```
 
 It may raise `AIUnavailable`. Prompts, actions and answers are checked as they
-are for a real call.
+are for a real call, and no request is sent.
 
 To call real models from your own machine, set `HYPERSCALE_AI_CONFIG_FILE` to a
 copy of the model setting, and the residency and credit settings too. It uses
@@ -310,8 +316,10 @@ def test_says_when_there_is_no_usable_answer(client, ai_fake):
   `settled` or `cancelled`.
 
 The fixture fails the test if a reservation is left open, or if `answer` isn't
-something a model could answer. Leave `HYPERSCALE_AI_PARAMETER` unset in tests:
-if it's set, the fixture looks up the real model names in AWS.
+something a model could answer. It never reads the model setting, even if one is
+configured, so every `model_key` is a placeholder such as
+`bedrock:global.anthropic.fake-balanced`. It does use the app's residency, if
+that's set.
 
 ## Try the real models
 

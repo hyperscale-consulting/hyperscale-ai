@@ -1,5 +1,8 @@
 import json
 import logging
+import os
+import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from collections.abc import Iterator
@@ -573,3 +576,49 @@ def test_with_nothing_cached_threads_wait_for_one_fetch(
     assert early == set()
     assert [c.result() for c in calls] == [expected] * 8
     assert len(ssm.calls) == 1
+
+
+FORK_DURING_REFRESH = """
+import json, os, signal, sys, threading, time
+from django.conf import settings
+from hyperscale.ai import config
+from tests.test_config import document
+
+parent, refreshing, now = os.getpid(), threading.Event(), [0]
+settings.HYPERSCALE_AI_PARAMETER = "/example/ai/test"
+config.central_setting = config.SettingCache(clock=lambda: now[0])
+
+class SSM:
+    cache, slow = False, False
+
+    def get_parameter(self, **kwargs):
+        if self.slow and os.getpid() == parent:
+            refreshing.set()
+            time.sleep(60)
+        return {"Parameter": {"Value": json.dumps(document(cache=self.cache))}}
+
+ssm = SSM()
+config.ssm_client = lambda: ssm
+if sys.argv[1] == "later":
+    config.central_setting.get()
+    now[0] = 61
+ssm.cache = ssm.slow = True
+threading.Thread(target=config.central_setting.get, daemon=True).start()
+refreshing.wait()
+child = os.fork()
+if child == 0:
+    signal.alarm(5)
+    models = config.central_setting.get()
+    os._exit(0 if models["balanced", "global"].cache else 1)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.parametrize("which", ["first", "later"])
+def test_a_process_forked_during_a_refresh_does_its_own(which: str) -> None:
+    ran = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", FORK_DURING_REFRESH, which], timeout=30
+    )
+
+    assert ran.returncode == 0

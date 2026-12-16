@@ -7,6 +7,7 @@ setting must not break a running app, so the last good one is kept.
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -83,25 +84,26 @@ class InvalidSetting(ValueError):
 def choose_model(action: Action) -> ModelChoice:
     """The model for this action. May fetch the setting, so it can block."""
     if uses_fake():
-        return choose_for_a_fake(action)
+        return _choose_for_a_fake(action)
     residency = effective_residency(action)
     return central_setting.get()[action.model_class, residency]
 
 
 def uses_fake() -> bool:
-    """Whether the app's development fake answers calls, and credits are faked."""
+    """Whether the app's development fake answers calls, and credits are faked.
+
+    The `ai_fake` pytest fixture replaces this, to say yes.
+    """
     fake = getattr(settings, "HYPERSCALE_AI_FAKE", "")
-    return bool(settings.DEBUG and fake and not _has_setting())
+    return bool(settings.DEBUG and fake and not (_local_file() or _parameter()))
 
 
-def choose_for_a_fake(action: Action) -> ModelChoice:
-    """`choose_model`, but for an app that may have nothing set.
+def _choose_for_a_fake(action: Action) -> ModelChoice:
+    """A model that can't be mistaken for a real one. No setting is read.
 
-    It refuses the same actions. Its own model can't be mistaken for a real one.
+    It refuses the same actions as for real, but the app needs no residency.
     """
     residency = effective_residency(action, unset="global")
-    if _has_setting():
-        return central_setting.get()[action.model_class, residency]
     model_id = f"{_route(residency)}anthropic.fake-{action.model_class}"
     return ModelChoice(PROVIDER + model_id, model_id, residency, None, False)
 
@@ -130,6 +132,10 @@ class SettingCache:
             raise AIUnavailable("no_model_setting")
         return self._models
 
+    def replace_lock(self) -> None:
+        """For a forked process: the thread that held it may not be there."""
+        self._refreshing = threading.Lock()
+
     def _is_due(self) -> bool:
         return self._clock() >= self._refresh_at
 
@@ -143,6 +149,9 @@ class SettingCache:
 
 
 central_setting = SettingCache()
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: central_setting.replace_lock())
 
 
 @cache
@@ -168,10 +177,6 @@ def _local_file() -> str:
 
 def _parameter() -> str:
     return getattr(settings, "HYPERSCALE_AI_PARAMETER", "")
-
-
-def _has_setting() -> bool:
-    return bool(_local_file() or _parameter())
 
 
 def _read_document() -> str:

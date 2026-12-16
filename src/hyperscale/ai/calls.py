@@ -28,6 +28,7 @@ from asgiref.sync import sync_to_async
 from hyperscale.ai import bedrock
 from hyperscale.ai import config
 from hyperscale.ai import credits
+from hyperscale.ai import fakes
 from hyperscale.ai.actions import Action
 from hyperscale.ai.actions import MAX_TOKENS
 from hyperscale.ai.bedrock import NoAnswer
@@ -258,10 +259,13 @@ def build_request(
     if not 0 < timeout <= MAX_TIMEOUT:
         raise ValueError(f"timeout must be above 0 and at most {MAX_TIMEOUT} seconds.")
     parts = clean(prompt)
+    schema = output if isinstance(output, dict) else output.model_json_schema()
+    if config.uses_fake():
+        fakes.check_schema(schema)
     return Request(
         instructions=instructions,
         parts=parts,
-        schema=output if isinstance(output, dict) else output.model_json_schema(),
+        schema=schema,
         max_tokens=MAX_TOKENS[action.budget_tier],
         timeout=timeout,
         effort=action.effort,

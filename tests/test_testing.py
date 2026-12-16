@@ -1,10 +1,8 @@
 import asyncio
-import json
 import os
 import subprocess
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,13 +18,13 @@ from hyperscale.ai import InsufficientCredits
 from hyperscale.ai import run
 from hyperscale.ai import UnusableAnswer
 from hyperscale.ai.config import SettingCache
+from hyperscale.ai.config import ssm_client
 from hyperscale.ai.content import Part
 from hyperscale.ai.testing import AIFake
 from hyperscale.ai.testing import FakeReservation
 from tests.stubs import action
 from tests.stubs import FakeAWS
 from tests.stubs import FakeCredits
-from tests.test_config import document
 
 pytest_plugins = ["pytester"]
 
@@ -164,6 +162,16 @@ def test_a_bad_prompt_is_refused(ai_fake: AIFake, how: str, prompt: Any) -> None
     assert (ai_fake.calls, ai_fake.reservations) == ([], [])
 
 
+@both
+def test_a_schema_that_bedrock_would_refuse(ai_fake: AIFake, how: str) -> None:
+    ai_fake.answer = {"ok": True}
+
+    error = failure(ValueError, how, output={"type": ["object", "null"]})
+
+    assert "additionalProperties" in str(error)
+    assert (ai_fake.calls, ai_fake.reservations) == ([], [])
+
+
 def test_a_bad_action_or_residency_still_fails(
     ai_fake: AIFake, settings: Settings
 ) -> None:
@@ -179,22 +187,29 @@ def test_a_bad_action_or_residency_still_fails(
         call("run")
 
 
-def test_a_configured_setting_is_used(
-    ai_fake: AIFake,
-    settings: Settings,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+def test_a_configured_setting_is_never_read(
+    ai_fake: AIFake, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    made: list[Any] = []
+
+    def client(*args: Any, **kwargs: Any) -> None:
+        made.append(args)
+
+    ssm_client.cache_clear()
+    monkeypatch.setattr("boto3.client", client)
     monkeypatch.setattr("hyperscale.ai.config.central_setting", SettingCache())
-    (tmp_path / "models.json").write_text(json.dumps(document()))
     settings.DEBUG = True
-    settings.HYPERSCALE_AI_CONFIG_FILE = str(tmp_path / "models.json")
+    settings.HYPERSCALE_AI_RESIDENCY = "eu"
+    settings.HYPERSCALE_AI_PARAMETER = "/example/ai/test"
     ai_fake.answer = {"ok": True}
 
     call("run")
+    settings.HYPERSCALE_AI_CONFIG_FILE = "/nowhere"
+    call("run")
 
-    [reservation] = ai_fake.reservations
-    assert reservation.model_key == "bedrock:global.anthropic.claude-sonnet-5-5"
+    key = "bedrock:eu.anthropic.fake-balanced"
+    assert [r.model_key for r in ai_fake.reservations] == [key, key]
+    assert made == []
 
 
 def test_it_beats_the_apps_own_fake(ai_fake: AIFake, settings: Settings) -> None:
@@ -242,7 +257,7 @@ def test_the_fixture_is_there_once_installed(app: pytest.Pytester) -> None:
         "    assert call('run') == {'ok': True}\n"
     )
 
-    ran = app.runpytest_subprocess("-W", "error")
+    ran = app.runpytest_subprocess("-W", "error", timeout=60)
 
     ran.assert_outcomes(passed=1)
 
@@ -260,7 +275,7 @@ def test_ai_fake_fails_on_an_unclosed_reservation(app: pytest.Pytester) -> None:
         "    assert [r.outcome for r in ai_fake.reservations] == ['open']\n"
     )
 
-    ran = app.runpytest_subprocess()
+    ran = app.runpytest_subprocess(timeout=60)
 
     ran.assert_outcomes(passed=1, errors=1)
     ran.stdout.fnmatch_lines(["*Never settled or cancelled: *FakeReservation*"])
@@ -286,7 +301,7 @@ def test_a_mistake_in_the_test_fails_it(
         APP + f"def test_it(ai_fake):\n    ai_fake.answer = {answer}\n    call({how!r})"
     )
 
-    ran = app.runpytest_subprocess()
+    ran = app.runpytest_subprocess(timeout=60)
 
     assert ran.ret == 1
     ran.stdout.fnmatch_lines([f"E *{said}"])

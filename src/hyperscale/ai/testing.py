@@ -137,7 +137,8 @@ class AIFake:
 def ai_fake(monkeypatch: pytest.MonkeyPatch) -> Iterator[AIFake]:
     """The model and the credit service, played by the test. See AIFake."""
     fake = AIFake()
-    monkeypatch.setattr(config, "choose_model", config.choose_for_a_fake)
+    # So no setting is read, and schemas are checked.
+    monkeypatch.setattr(config, "uses_fake", lambda: True)
     monkeypatch.setattr(bedrock, "send", fake.send)
     monkeypatch.setattr(calls, "UNUSABLE_STOPS", fake.stops)
     for name in ("reserve", "settle", "cancel"):

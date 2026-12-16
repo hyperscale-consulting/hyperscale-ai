@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls when no model setting is configured. Credits are faked too.
 - `ai_fake`: a pytest fixture that plays the model and the credit service. It
   fails a test that leaves a reservation open.
+- Both fakes raise `ValueError` for an output schema with an object that Bedrock
+  would be sent without `additionalProperties: false`.
 - `manage.py ai_probe`: send each action's sample request to its real model,
   without using credits.
 - The errors `AIError`, `InsufficientCredits`, `AIUnavailable` and
