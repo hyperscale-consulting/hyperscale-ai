@@ -715,6 +715,10 @@ def test_failed_settle_still_returns_the_result(
     record = logged(caplog, "ai.settle_failed")
     assert (record["level"], record["reservation_id"]) == ("ERROR", "res-1")
     assert (record["status"], record["error_code"]) == (409, "already_settled")
+    # Enough to work out a missed charge, and still no content.
+    assert (record["input_tokens"], record["output_tokens"]) == (110, 5)
+    assert record["cache_read_tokens"] == 70
+    assert CANARY not in caplog.text
 
 
 @both

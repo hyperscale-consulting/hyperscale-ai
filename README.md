@@ -391,7 +391,7 @@ fails they also hold the AWS request ID and the start of AWS's error message.
 | `ai.call_settled` | INFO | the model answered |
 | `ai.call_failed` | WARNING | the model didn't answer |
 | `ai.reserve_failed` | ERROR | the credit service failed |
-| `ai.settle_failed` | ERROR | the app got its answer, but the customer wasn't charged |
+| `ai.settle_failed` | ERROR | the app got its answer, but the settle failed, so the customer may not have been charged: check the reservation. The record has the token counts |
 | `ai.cancel_failed` | WARNING | the reservation will expire by itself |
 | `ai.setting_refresh_failed` | ERROR | the model setting couldn't be read |
 | `ai.fake_failed` | ERROR | your development fake raised an error, or didn't return a dict |

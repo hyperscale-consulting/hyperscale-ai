@@ -364,8 +364,11 @@ class _Metered:
                 provider_usage={"provider": "bedrock", "model": model, **usage},
             )
         except Exception as error:
-            # The customer wasn't charged, and still gets the result.
-            logger.error("ai.settle_failed", extra=self.facts | _describe(error))
+            # The customer still gets the result. They may not have been
+            # charged: a settle that landed but whose reply was lost has
+            # charged them. The usage is logged to check the reservation.
+            extra = self.facts | usage | _describe(error)
+            logger.error("ai.settle_failed", extra=extra)
         else:
             logger.info("ai.call_settled", extra=self.facts | usage)
 
