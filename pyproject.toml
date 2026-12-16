@@ -70,7 +70,7 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
-    "boto3-stubs[ssm]>=1.40",
+    "boto3-stubs[bedrock-runtime,ssm]>=1.40",
     "django-stubs>=6.1.1",
     "pre-commit>=4.6.2",
     "pyright>=1.1.414",

@@ -23,6 +23,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 from hyperscale.ai.actions import Action
 from hyperscale.ai.actions import effective_residency
+from hyperscale.ai.actions import Effort
 from hyperscale.ai.actions import EFFORTS
 from hyperscale.ai.actions import MODEL_CLASSES
 from hyperscale.ai.actions import ModelClass
@@ -64,7 +65,7 @@ class ModelChoice:
     model_key: str  # "bedrock:global.anthropic.claude-sonnet-5-5"
     model_id: str  # the part after "bedrock:"
     residency: Residency
-    thinking: str | None
+    thinking: Effort | None
     cache: bool
 
 

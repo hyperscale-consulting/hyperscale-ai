@@ -65,6 +65,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+bedrock-runtime = [
+    { name = "mypy-boto3-bedrock-runtime" },
+]
 ssm = [
     { name = "mypy-boto3-ssm" },
 ]
@@ -432,7 +435,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "boto3-stubs", extra = ["ssm"] },
+    { name = "boto3-stubs", extra = ["bedrock-runtime", "ssm"] },
     { name = "django-stubs" },
     { name = "pre-commit" },
     { name = "pyright" },
@@ -452,7 +455,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "boto3-stubs", extras = ["ssm"], specifier = ">=1.40" },
+    { name = "boto3-stubs", extras = ["bedrock-runtime", "ssm"], specifier = ">=1.40" },
     { name = "django-stubs", specifier = ">=6.1.1" },
     { name = "pre-commit", specifier = ">=4.6.2" },
     { name = "pyright", specifier = ">=1.1.414" },
@@ -505,6 +508,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/a5/96/f88ca441df428d281080c4840afe4817c443c3bb59486b79daa3c1e8575d/logfire_api-6.2.0.tar.gz", hash = "sha256:f4583a9c818fc4638a53d43c2de8f8850eeac897272db674548db14775db97ea", size = 108904, upload-time = "2026-12-05T18:35:29.417Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/dc/89/440d6fe1818ffd220cb4b0e993f4105a8f9c91586a41365dba1951b2c4e6/logfire_api-6.2.0-py3-none-any.whl", hash = "sha256:d3dda93e1a41c21912f54a65a27a80a2f13dcc4e222fd7c6e42b2bf4d3c490e3", size = 165003, upload-time = "2026-12-05T18:35:24.992Z" },
+]
+
+[[package]]
+name = "mypy-boto3-bedrock-runtime"
+version = "1.45.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/09/04/c697fe43d0c273759560d681a14264d35f6945391a80d4b64ed0242daa6e/mypy_boto3_bedrock_runtime-1.45.0.tar.gz", hash = "sha256:b1f79d763cf99298be6d8be3d953c11ead4c26126a617b2d86df4a7523581a26", size = 31785, upload-time = "2026-12-14T22:01:26.611Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/39/3a/18558731f0e140459fbab2d84d3abb5aa8bbd0811f5d1b062a2214021f3d/mypy_boto3_bedrock_runtime-1.45.0-py3-none-any.whl", hash = "sha256:21e102eb04e5d6e21a82363cf7a05b268a18e699bbf8ff25cc79cf106544d737", size = 38240, upload-time = "2026-12-14T22:01:25.173Z" },
 ]
 
 [[package]]

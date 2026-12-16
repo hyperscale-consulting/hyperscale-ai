@@ -1,0 +1,396 @@
+"""Reserve credits, call Bedrock once, then settle or cancel.
+
+However a call ends, its reservation gets exactly one settle or one cancel: a
+settle if the model answered, even when the answer is no use.
+
+The errors raised to an app have no cause or context, because the original can
+hold the model's answer or a request, and a logged traceback would show it.
+"""
+
+import asyncio
+import json
+import logging
+from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
+from contextvars import copy_context
+from dataclasses import asdict
+from dataclasses import dataclass
+from functools import partial
+from typing import Any
+from typing import cast
+from typing import overload
+from typing import TYPE_CHECKING
+
+from asgiref.sync import sync_to_async
+
+from hyperscale.ai import bedrock
+from hyperscale.ai import config
+from hyperscale.ai import credits
+from hyperscale.ai.actions import Action
+from hyperscale.ai.actions import MAX_TOKENS
+from hyperscale.ai.bedrock import NoAnswer
+from hyperscale.ai.bedrock import Reply
+from hyperscale.ai.bedrock import Request
+from hyperscale.ai.config import ModelChoice
+from hyperscale.ai.content import clean
+from hyperscale.ai.content import Part
+from hyperscale.ai.credits import CreditServiceError
+from hyperscale.ai.credits import Reservation
+from hyperscale.ai.errors import AIUnavailable
+from hyperscale.ai.errors import InsufficientCredits
+from hyperscale.ai.errors import UnusableAnswer
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+type Prompt = str | Sequence[Part]
+type Metadata = Mapping[str, int | str]
+type Output = dict[str, Any] | type[BaseModel]
+
+logger = logging.getLogger(__name__)
+
+# A reservation lasts ten minutes, and has to be settled within it.
+MAX_TIMEOUT = 540
+
+USABLE_STOPS = ("end_turn", "stop_sequence")
+UNUSABLE_STOPS = {
+    "max_tokens": "cut_off",
+    "model_context_window_exceeded": "cut_off",
+    "refusal": "refused",
+    "content_filtered": "filtered",
+    "guardrail_intervened": "filtered",
+}
+
+
+@overload
+def run[M: BaseModel](
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: type[M],
+    parse: None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> M: ...
+@overload
+def run(
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: dict[str, Any],
+    parse: None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> dict[str, Any]: ...
+@overload
+def run[T](
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: Output,
+    parse: Callable[[Any], T],
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> T: ...
+def run(
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: Output,
+    parse: Callable[[Any], Any] | None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> Any:
+    """Ask a model for one answer.
+
+    ``output`` is a pydantic model, or a JSON schema for a dict. ``parse``, if
+    given, turns that into the result. It refuses an answer with ValueError or
+    UnusableAnswer.
+
+    ``timeout`` is in seconds and covers the whole model request, up to 540.
+
+    Raises InsufficientCredits, AIUnavailable or UnusableAnswer, or ValueError
+    for a prompt or timeout that can't be used.
+    """
+    _refuse_event_loop()
+    choice = config.choose_model(action)
+    request = build_request(
+        action,
+        instructions=instructions,
+        prompt=prompt,
+        output=output,
+        timeout=timeout,
+    )
+    metered = _reserve(action, choice, metadata)
+    try:
+        reply = asyncio.run(_ask(choice, request, stream=False))
+    except asyncio.CancelledError:
+        reply = NoAnswer("model_error", error_code="CancelledError")
+    except BaseException:  # such as KeyboardInterrupt
+        metered.cancel(NoAnswer("cancelled"))
+        raise
+    metered.close(reply)
+    if isinstance(reply, NoAnswer):
+        raise AIUnavailable(reply.reason)
+    return _read(reply, output, parse)
+
+
+@overload
+async def arun[M: BaseModel](
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: type[M],
+    parse: None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> M: ...
+@overload
+async def arun(
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: dict[str, Any],
+    parse: None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> dict[str, Any]: ...
+@overload
+async def arun[T](
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: Output,
+    parse: Callable[[Any], T],
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> T: ...
+async def arun(
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: Output,
+    parse: Callable[[Any], Any] | None = None,
+    metadata: Metadata | None = None,
+    timeout: float = 30,
+) -> Any:
+    """`run` for async code. It streams, so a long answer keeps its connection.
+
+    ``parse`` runs in a thread, so it may use the ORM. Cancelling this cancels
+    the reservation too, unless the model has already answered.
+    """
+    choice = await asyncio.to_thread(config.choose_model, action)
+    request = build_request(
+        action,
+        instructions=instructions,
+        prompt=prompt,
+        output=output,
+        timeout=timeout,
+    )
+    reserving = _in_thread(partial(_reserve, action, choice, metadata))
+    cancelled = await _finish(reserving)
+    if cancelled:
+        if not reserving.exception():
+            undo = partial(reserving.result().cancel, NoAnswer("cancelled"))
+            await _finish(_in_thread(undo))
+        raise cancelled
+    metered = reserving.result()
+
+    asking = asyncio.create_task(_ask(choice, request, stream=True))
+    cancelled = await _finish(asking, stop=True)
+    if not asking.cancelled() and not asking.exception():
+        reply = asking.result()
+    elif cancelled:
+        reply = NoAnswer("cancelled")
+    else:
+        reply = NoAnswer("model_error", error_code="CancelledError")
+
+    cancelled = await _finish(_in_thread(partial(metered.close, reply))) or cancelled
+    if cancelled:
+        raise cancelled
+    if isinstance(reply, NoAnswer):
+        raise AIUnavailable(reply.reason)
+    return await sync_to_async(_read)(reply, output, parse)
+
+
+def build_request(
+    action: Action,
+    *,
+    instructions: str,
+    prompt: Prompt,
+    output: Output,
+    timeout: float,
+) -> Request:
+    """What to send for an action. Raises ValueError if it can't be sent."""
+    if not 0 < timeout <= MAX_TIMEOUT:
+        raise ValueError(f"timeout must be above 0 and at most {MAX_TIMEOUT} seconds.")
+    return Request(
+        instructions=instructions,
+        parts=clean(prompt),
+        schema=output if isinstance(output, dict) else output.model_json_schema(),
+        max_tokens=MAX_TOKENS[action.budget_tier],
+        timeout=timeout,
+        effort=action.effort,
+    )
+
+
+def _refuse_event_loop() -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError("run() can't be used inside an event loop. Use `await arun()`.")
+
+
+async def _ask(
+    choice: ModelChoice, request: Request, *, stream: bool
+) -> Reply | NoAnswer:
+    """Call the model, for no longer than the request's timeout."""
+    try:
+        async with asyncio.timeout(request.timeout):
+            return await bedrock.send(choice, request, stream=stream)
+    except NoAnswer as error:
+        return error
+    except TimeoutError:
+        return NoAnswer("timeout")
+    except Exception as error:
+        # Its message may hold content.
+        return NoAnswer("model_error", error_code=type(error).__name__)
+
+
+def _in_thread[T](work: Callable[[], T]) -> asyncio.Future[T]:
+    """Start blocking work. Not a task, so a loop that shuts down can't drop it."""
+    loop = asyncio.get_running_loop()
+    return loop.run_in_executor(None, copy_context().run, work)
+
+
+async def _finish(
+    future: asyncio.Future[Any], *, stop: bool = False
+) -> asyncio.CancelledError | None:
+    """Wait until ``future`` is done, even if this task is cancelled meanwhile.
+
+    Returns the cancellation, for the caller to raise once the credits are dealt
+    with. ``stop`` passes it on to ``future``, which may still finish normally.
+    """
+    cancelled = None
+    while not future.done():
+        try:
+            await asyncio.wait([future])
+        except asyncio.CancelledError as error:
+            cancelled = error
+            if stop:
+                future.cancel()
+    return cancelled
+
+
+@dataclass(frozen=True)
+class _Metered:
+    """A reservation, and how to close it. Closing never raises an Exception."""
+
+    reservation: Reservation
+    facts: dict[str, str]  # for the logs
+
+    def close(self, reply: Reply | NoAnswer) -> None:
+        if isinstance(reply, NoAnswer):
+            self.cancel(reply)
+        else:
+            self.settle(reply)
+
+    def settle(self, reply: Reply) -> None:
+        usage = asdict(reply.usage)
+        model = self.facts["model"]
+        try:
+            credits.settle(
+                self.reservation,
+                provider_request_id=reply.request_id,
+                provider_usage={"provider": "bedrock", "model": model, **usage},
+            )
+        except Exception as error:
+            # The customer wasn't charged, and still gets the result.
+            logger.error("ai.settle_failed", extra=self.facts | _describe(error))
+        else:
+            logger.info("ai.call_settled", extra=self.facts | usage)
+
+    def cancel(self, failure: NoAnswer) -> None:
+        try:
+            credits.cancel(self.reservation)
+        except Exception as error:
+            # The reservation will expire.
+            logger.warning("ai.cancel_failed", extra=self.facts | _describe(error))
+        logger.warning(
+            "ai.call_failed",
+            extra={
+                **self.facts,
+                "reason": failure.reason,
+                "status": failure.status,
+                "aws_request_id": failure.request_id,
+                "error_code": failure.error_code,
+                "aws_message": failure.aws_message[:500],
+            },
+        )
+
+
+def _reserve(
+    action: Action, choice: ModelChoice, metadata: Metadata | None
+) -> _Metered:
+    facts = {
+        "action": action.name,
+        "model": choice.model_id,
+        "residency": choice.residency,
+    }
+    try:
+        reservation = credits.reserve(
+            operation=action.name,
+            model_key=choice.model_key,
+            pricing_tier=action.budget_tier,
+            metadata=metadata or {},
+        )
+    except CreditServiceError as error:
+        failure = error
+    else:
+        facts["reservation_id"] = reservation.reservation_id
+        return _Metered(reservation, facts)
+    if failure.status == 402:
+        raise InsufficientCredits("insufficient_credits")
+    logger.error("ai.reserve_failed", extra=facts | _describe(failure))
+    raise AIUnavailable("credit_service")
+
+
+def _describe(error: Exception) -> dict[str, Any]:
+    if isinstance(error, CreditServiceError):
+        return {
+            "status": error.status,
+            "error_code": error.code,
+            "error_message": error.message,
+        }
+    return {"status": None, "error_code": type(error).__name__, "error_message": ""}
+
+
+def _read(reply: Reply, output: Output, parse: Callable[[Any], Any] | None) -> Any:
+    """The result in an answer. Raises UnusableAnswer if it has none."""
+    if reply.stop not in USABLE_STOPS:
+        raise UnusableAnswer(UNUSABLE_STOPS.get(reply.stop, "invalid_output"))
+    if not reply.text.strip():
+        raise UnusableAnswer("empty")
+    # The errors are raised outside each `except`, which would add a context.
+    reason = "bad_json"
+    try:
+        value: object = json.loads(reply.text)
+        reason = "invalid_output"
+        if not isinstance(output, dict):
+            value = output.model_validate_json(reply.text)
+        elif not isinstance(value, dict):
+            raise ValueError
+        return parse(value) if parse else cast("object", value)
+    except ValueError, RecursionError:
+        pass
+    raise UnusableAnswer(reason)
