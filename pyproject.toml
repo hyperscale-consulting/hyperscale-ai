@@ -1,6 +1,6 @@
 [project]
 name = "hyperscale-ai"
-version = "0.1.0"
+version = "0.1.1"
 description = "AI calls for Django apps on Amazon Bedrock, with the model chosen by one central setting"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -35,7 +35,7 @@ Changelog = "https://github.com/hyperscale-consulting/hyperscale-ai/blob/main/CH
 Issues = "https://github.com/hyperscale-consulting/hyperscale-ai/issues"
 
 [build-system]
-requires = ["uv_build>=0.12.13,<0.13.0"]
+requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
