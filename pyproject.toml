@@ -35,7 +35,7 @@ Changelog = "https://github.com/hyperscale-consulting/hyperscale-ai/blob/main/CH
 Issues = "https://github.com/hyperscale-consulting/hyperscale-ai/issues"
 
 [build-system]
-requires = ["uv_build>=0.13.13,<0.14.0"]
+requires = ["uv_build>=0.13.13,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
