@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+### Fixed
+
+- The source distribution uses the pax tar format, which PyPI will require. The
+  code is the same as in 0.1.0.
+
+## [0.1.0] - 2026-12-22
+
 ### Added
 
 - `hyperscale.ai.Action`: one thing an app asks a model to do, by model class,
